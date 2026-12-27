@@ -1,0 +1,4 @@
+#!/bin/sh
+# lx06-assistant state hook: $1 = idle | listening | thinking | speaking | executing | confirm | error.
+# Drives the LED ring (lx06-led).
+exec lx06-led state "$1"

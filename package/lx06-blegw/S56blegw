@@ -1,0 +1,24 @@
+#!/bin/sh
+# lx06-blegw: Bluetooth Mesh gateway (package/lx06-blegw) behind lx06-miot. Mesh keys and the device table
+# come from the cloud and are cached in /data/lx06/mesh_ctl.json and mesh_devices.json (private).
+
+DAEMON=/usr/sbin/lx06-blegw
+PIDFILE=/run/lx06-blegw.pid
+
+case "$1" in
+start)
+	[ ! -e /run/lx06/ble-oobe ] || exit 0
+	[ -r /data/lx06/ot.id ] || { echo "blegw: no /data/lx06/ot.id (no cloud), not started"; exit 0; }
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "blegw: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

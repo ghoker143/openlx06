@@ -1,0 +1,13 @@
+config BR2_PACKAGE_LX06_BT
+	bool "lx06-bt"
+	depends on BR2_PACKAGE_LX06_MIOT
+	depends on BR2_PACKAGE_FDK_AAC_ARCH_SUPPORTS
+	depends on BR2_INSTALL_LIBSTDCPP
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_SBC
+	select BR2_PACKAGE_FDK_AAC
+	help
+	  Classic Bluetooth speaker: A2DP sink (SDP, AVDTP, SBC via
+	  libsbc, AAC via fdk-aac) on kernel L2CAP and the management
+	  API, without BlueZ; exposes mibt.* to the Mi Home app through
+	  lx06-miot.

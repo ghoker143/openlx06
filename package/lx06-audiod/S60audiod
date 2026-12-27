@@ -1,0 +1,30 @@
+#!/bin/sh
+# lx06-audiod: microphone front end + wake word (package/lx06-audiod). Needs the routing from S30audio
+# and the stock wake-word / DNN VAD models in /data/lx06/models (kws-l1.bin kws-l2.bin vad.bin from vendor/,
+# tools/extract-wakeup.py; kept out of the image for space). Events: /run/lx06-audiod/event, audio: .../asr.
+
+DAEMON=/usr/sbin/lx06-audiod
+PIDFILE=/run/lx06-audiod.pid
+MODELS=/data/lx06/models
+# extra options, e.g. AUDIOD_OPTS="-e 800 -w 6000" (end silence, wait for speech; see lx06-audiod -h)
+AUDIOD_OPTS=
+# shellcheck source=/dev/null
+[ -f /data/etc/default/audiod ] && . /data/etc/default/audiod
+
+case "$1" in
+start)
+	[ -f $MODELS/kws-l1.bin ] && [ -f $MODELS/kws-l2.bin ] || { echo "audiod: no wake-word models"; exit 0; }
+	# shellcheck disable=SC2086 # we need the word splitting
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -m $MODELS -V $MODELS/vad.bin $AUDIOD_OPTS
+	echo "audiod: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

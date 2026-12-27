@@ -1,0 +1,106 @@
+From: lx06-os
+Subject: [PATCH] arm: meson: spl: axg: move on from a FIP copy that hangs
+
+Leave the watchdog running, 60 s, when the SPL enters BL31. Remember the copy
+in a register that outlives resets; if U-Boot did not mark it good by the next
+one, boot the next copy.
+
+Upstream: not submitted
+---
+diff --git a/arch/arm/mach-meson/Kconfig b/arch/arm/mach-meson/Kconfig
+index 48998d7c6..8a15a6d9f 100644
+--- a/arch/arm/mach-meson/Kconfig
++++ b/arch/arm/mach-meson/Kconfig
+@@ -202,6 +202,14 @@ config MESON_SPL_FIP_NAND_COPIES
+ 	int "Number of package copies in NAND"
+ 	default 4
+ 
++config MESON_SPL_FIP_WATCHDOG_MS
++	int "Watchdog timeout from BL31 on, in milliseconds"
++	range 1000 65535
++	default 60000
++	help
++	  The watchdog keeps running when the SPL enters BL31. U-Boot has to
++	  service it, or to stop it, within this time.
++
+ config MESON_SPL_FIP_RAM_ADDR
+ 	hex "Address of the package in DRAM on USB boot"
+ 	default 0x0200c000
+diff --git a/arch/arm/mach-meson/spl-fip.c b/arch/arm/mach-meson/spl-fip.c
+index f2bdfbb25..4a04f2b85 100644
+--- a/arch/arm/mach-meson/spl-fip.c
++++ b/arch/arm/mach-meson/spl-fip.c
+@@ -22,6 +22,11 @@
+ #include <linux/string.h>
+ #include <u-boot/sha256.h>
+ 
++/* PREG_STICKY_REG3 */
++#define FIP_STATE_REG		0xff6345ccUL
++#define FIP_STATE_MASK		0xffffff00
++#define FIP_TRIED		0x4c584600	/* "LXF", copy number below; U-Boot sets bit 8 */
++
+ #define FIP_TOC_NAME		0xaa640001
+ #define FIP_TOC_SERIAL		0x12345678
+ #define FIP_HDR_SIZE		SZ_16K
+@@ -232,11 +237,30 @@ static int fip_load(fip_read_t read, ulong base)
+ 	return sha256_match(BL31_ADDR, h->payload_size, h->payload_sha256) ? 0 : -EIO;
+ }
+ 
++/*
++ * A package may load well and hang later. Its number stays in a register that
++ * outlives every reset but not a power cycle, with FIP_TRIED until U-Boot turns
++ * that into FIP_GOOD. If the watchdog resets the board before, the next copy
++ * gets its turn.
++ */
++static int fip_first_copy(void)
++{
++	u32 last = readl(FIP_STATE_REG);
++
++	if ((last & FIP_STATE_MASK) != FIP_TRIED ||
++	    (last & 0xff) >= CONFIG_MESON_SPL_FIP_NAND_COPIES)
++		return 0;
++
++	printf("FIP copy %u did not reach U-Boot, trying the next\n", last & 0xff);
++
++	return ((last & 0xff) + 1) % CONFIG_MESON_SPL_FIP_NAND_COPIES;
++}
++
+ static int fip_load_nand(void)
+ {
+ 	ulong start = timer_get_us();
+-	ulong copy = CONFIG_MESON_SPL_FIP_NAND_OFFSET;
+-	int i, ret;
++	int i, n, ret;
++	ulong copy;
+ 
+ 	ret = meson_nand_spl_init();
+ 	if (ret) {
+@@ -244,12 +268,16 @@ static int fip_load_nand(void)
+ 		return ret;
+ 	}
+ 
++	n = fip_first_copy();
+ 	for (i = 0; i < CONFIG_MESON_SPL_FIP_NAND_COPIES; i++) {
++		copy = CONFIG_MESON_SPL_FIP_NAND_OFFSET + n * CONFIG_MESON_SPL_FIP_NAND_STEP;
+ 		ret = fip_load(fip_read_nand, copy);
+ 		printf("FIP in NAND at 0x%lx: %d, %lu us\n", copy, ret, timer_get_us() - start);
+-		if (!ret)
++		if (!ret) {
++			writel(FIP_TRIED | n, FIP_STATE_REG);
+ 			break;
+-		copy += CONFIG_MESON_SPL_FIP_NAND_STEP;
++		}
++		n = (n + 1) % CONFIG_MESON_SPL_FIP_NAND_COPIES;
+ 	}
+ 
+ 	return ret;
+@@ -309,7 +337,8 @@ struct bl31_params *bl2_plat_get_bl31_params(ulong bl32_entry, ulong bl33_entry,
+ 			   AXG_AO_UART_TX_EMPTY, 100000);
+ 
+ 	invalidate_icache_all();
+-	meson_watchdog_disable();
++	/* U-Boot and Linux take it over */
++	meson_watchdog_start(CONFIG_MESON_SPL_FIP_WATCHDOG_MS);
+ 
+ 	return &params.std;
+ }

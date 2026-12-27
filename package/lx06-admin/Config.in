@@ -1,0 +1,10 @@
+config BR2_PACKAGE_LX06_ADMIN
+	bool "lx06-admin"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	depends on BR2_PACKAGE_LX06_AGENT
+	select BR2_PACKAGE_HOST_RUSTC
+	help
+	  Web page to look after lx06-agent: settings, memory,
+	  automations, conversations. Behind a reverse proxy, for people
+	  an OpenID Connect provider vouches for. Runs once
+	  /data/lx06/admin/admin.toml exists.

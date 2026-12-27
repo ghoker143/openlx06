@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Xiaomi Mi AI Speaker Pro (LX06), board v02: A113X, 128MB DDR3, KIOXIA TC58BVG0S3 1Gbit SLC NAND.
+ *
+ * Board GPIOs (vendor DT + /sys/kernel/debug/gpio on the stock kernel; same numbering as mainline):
+ *   GPIOX_16  Wi-Fi power/reset (high = on)      GPIOX_17  Wi-Fi host wake (in)
+ *   GPIOX_21  BT reset (bt_rfkill, high = on)    GPIOX_20  PWM_A: 32.768kHz to the RTL8821CS
+ *   GPIOZ_3   AW20054 LED driver enable          GPIOZ_6   TAS5805 PDN (codec_pdn)
+ *   GPIOZ_5   IR receiver power                  GPIOA_20  aux-in detect
+ *   GPIOAO_6  IR receiver (remote_input_ao)      GPIOAO_7  IR LED
+ *   GPIOAO_10/11 I2C_AO: AW20054 @0x3a           GPIOZ_8/9 I2C1 (vendor "i2c-B"): TAS5805M @0x2c
+ *   GPIOA_2/3/4 TDM-C SCLK/FS/DOUT0 -> TAS5805M  GPIOA_14-17 PDM DCLK/DIN0-2 (6 microphones)
+ *   SARADC ch0: 4-key resistor ladder (vendor key_val 0/182/313/602 of 1023 at 1.8V)
+ *
+ * Enabled: USB device port (console), NAND, RTL8821CS Wi-Fi (SDIO on sd_emmc_b) and Bluetooth (H5 on uart_A), audio
+ * (TAS5805M speaker amp, PDM microphones, playback loopback), ADC keys, aux-in switch, 18 RGB LEDs,
+ * IR receive/transmit, CPU DVFS (SCPI).
+ * Vendor NAND boundaries, with a separate env in boot0's last MiB. Bootloader, reserved
+ * keys and tpl are read-only. Each running slot can update the opposite boot/system pair.
+ */
+/dts-v1/;
+
+#include "meson-axg.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/gpio/meson-axg-gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	compatible = "xiaomi,lx06", "amlogic,a113x", "amlogic,meson-axg";
+	model = "Xiaomi Mi AI Speaker Pro (LX06)";
+
+	aliases {
+		serial0 = &uart_AO;
+		/* the secure-storage driver fills its local-bd-address from unifykey "mac_bt" */
+		bluetooth0 = &bluetooth;
+	};
+
+	/* Size is read from AO_SEC_GP_CFG0 (written by BL2); this node is a fallback. */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x8000000>;
+	};
+
+	/*
+	 * Kernel log of a panic/oops, kept across the reset (4 records of 64 KiB; S03pstore moves them to /data). Just
+	 * below BL31: BL2 and U-Boot load to 0x1000000-0x4000000 and from 0x5400000 up.
+	 */
+	reserved-memory {
+		ramoops: ramoops@4fc0000 {
+			compatible = "ramoops";
+			reg = <0x0 0x04fc0000 0x0 0x40000>;
+			record-size = <0x10000>;
+			ecc-size = <16>;
+		};
+	};
+
+	/* unifykeys (MAC addresses, serial) handed to BL31 by U-Boot's amlkey; read-only */
+	secure-storage {
+		compatible = "amlogic,meson-axg-secure-storage";
+	};
+
+	/* always-on 3.3V rail feeding the Wi-Fi module; meson-gx-mmc takes its OCR mask from vmmc-supply only */
+	vcc_3v3: regulator-vcc-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VCC_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	/* fixed 1.8V I/O rail of the SDIO bank (GPIOX); lets the MMC core run the UHS voltage-switch handshake */
+	vddio_1v8: regulator-vddio-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "VDDIO_1V8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	/* RTL8821CS sleep clock; the vendor kernel alternated two PWM periods to average 32.768kHz */
+	wifi32k: wifi32k {
+		compatible = "pwm-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+		pwms = <&pwm_ab 0 30518 0>;
+	};
+
+	/* Buttons: one resistor ladder on SARADC channel 0, 1.8V when released. Thresholds are the vendor
+	 * key_val (10-bit) scaled to microvolts; the key closest to the reading wins. */
+	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc 0>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1600000>;
+		/* mainline defaults to 500 ms, which misses normal short button taps */
+		poll-interval = <20>;
+
+		button-mute {
+			label = "mute";
+			linux,code = <KEY_MICMUTE>;
+			press-threshold-microvolt = <0>;
+		};
+		button-volume-up {
+			label = "volume-up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <320000>;
+		};
+		button-play {
+			label = "play";
+			linux,code = <KEY_PLAYPAUSE>;
+			press-threshold-microvolt = <551000>;
+		};
+		button-volume-down {
+			label = "volume-down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <1059000>;
+		};
+	};
+
+	/* 3.5mm aux-in jack detect (vendor "auxin_det"). Polled: AXG's gpio-intc cannot trigger on both edges.
+	 * High = plug in: with the jack empty the line reads low (checked on the board, 2026-12-19). */
+	gpio-keys-polled {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		switch-aux-in {
+			label = "aux-in";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LINEIN_INSERT>;
+			gpios = <&gpio GPIOA_20 GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	dmics: audio-codec-0 {
+		compatible = "dmic-codec";
+		#sound-dai-cells = <0>;
+		num-channels = <6>;
+		sound-name-prefix = "MIC";
+	};
+
+	/* aux-in: an external I2S ADC on TDM-B lane 1, no control lines (vendor DT: dummy codec, SoC is the clock
+	 * master, MCLK_B = 256 fs). es7241 is the mainline driver for such a pin-strapped ADC. */
+	linein: audio-codec-1 {
+		compatible = "everest,es7241";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "AUX";
+	};
+
+	sound {
+		compatible = "amlogic,axg-sound-card";
+		model = "LX06";
+		audio-aux-devs = <&tdmout_c>, <&tdmin_lb>, <&lb_a>, <&tdmin_b>;
+		/*
+		 * Echo-cancellation reference = TAS5805M SDOUT (post-DSP mono, both slots) on TDM-C lane 1
+		 * (GPIOA_5), captured by TDMIN_LB from the TDM-C input pad, as the vendor kernel does.
+		 * LB_A puts the 6 PDM microphones and these 2 reference slots into the same frame for TODDR_A.
+		 */
+		audio-routing = "TDMOUT_C IN 0", "FRDDR_A OUT 2",
+				"TDM_C Playback", "TDMOUT_C OUT",
+				"TDMIN_LB IN 5", "TDM_C Capture",
+				"LB_A IN 4", "PDM Capture",
+				"LB_A LB IN", "TDMIN_LB OUT",
+				"TODDR_A IN 4", "PDM Capture",
+				"TODDR_A IN 7", "LB_A OUT",
+				"TODDR_B IN 6", "TDMIN_LB OUT",
+				"TDMIN_B IN 1", "TDM_B Capture",
+				"TODDR_C IN 1", "TDMIN_B OUT";
+
+		clocks = <&clkc CLKID_HIFI_PLL>,
+			 <&clkc CLKID_MPLL0>,
+			 <&clkc CLKID_MPLL1>;
+		assigned-clocks = <&clkc CLKID_HIFI_PLL>,
+				  <&clkc CLKID_MPLL0>,
+				  <&clkc CLKID_MPLL1>;
+		assigned-clock-rates = <589824000>,
+				       <270950400>,
+				       <393216000>;
+
+		/* hw:0,0 speaker playback */
+		dai-link-0 {
+			sound-dai = <&frddr_a>;
+		};
+
+		/*
+		 * hw:0,1 "TODDR_A SRC SEL" = IN 7: 8 channels, mic 0-5 + reference (LB_A);
+		 *                            IN 4: 6 channels, microphones only.
+		 * The backends run with fixed channel counts (convert-channels), so the frontend channel
+		 * count is their sum and is not limited by either backend.
+		 */
+		dai-link-1 {
+			sound-dai = <&toddr_a>;
+			amlogic,unmerged-channels;
+		};
+
+		/* hw:0,2 echo-cancellation reference only (2 channels, same signal) */
+		dai-link-2 {
+			sound-dai = <&toddr_b>;
+		};
+
+		/* hw:0,3 aux-in: 2 channels from the jack's ADC (TDM-B -> TDMIN_B -> TODDR_C) */
+		dai-link-3 {
+			sound-dai = <&toddr_c>;
+		};
+
+		dai-link-4 {
+			sound-dai = <&tdmif_c>;
+			dai-format = "i2s";
+			dai-tdm-slot-tx-mask-0 = <1 1>;
+			dai-tdm-slot-rx-mask-1 = <1 1>;
+			mclk-fs = <256>;
+			convert-channels = <2>;
+
+			codec {
+				sound-dai = <&tas5805m>;
+			};
+		};
+
+		dai-link-5 {
+			sound-dai = <&pdm>;
+			convert-channels = <6>;
+
+			codec {
+				sound-dai = <&dmics>;
+			};
+		};
+
+		dai-link-6 {
+			sound-dai = <&tdmif_b>;
+			dai-format = "i2s";
+			dai-tdm-slot-rx-mask-1 = <1 1>;
+			mclk-fs = <256>;
+
+			codec {
+				sound-dai = <&linein>;
+			};
+		};
+	};
+
+	/* SoC temperature: channel 6 of the SAR ADC that also reads the buttons, sampled by Linux itself (kernel
+	 * patch 0008) and not through the SCP, so the two never compete for the ADC. 8 is the index of the
+	 * temperature channel in the driver. The calibration in the AO secure registers is only there once BL31
+	 * has told BL30 where the eFuse has it (TF-A patch 0005). */
+	soc_temp: thermal-sensor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&saradc 8>;
+		io-channel-names = "sensor-channel";
+	};
+
+	/* The vendor DT throttles from 75/85 degC (power allocator) and effectively has no critical trip.
+	 * Performance first here (the enclosure keeps it far below this; A113X Tj max 125 degC): step-wise
+	 * cpufreq throttling only from 100 degC as a thermal escape, orderly shutdown at 115 degC. */
+	thermal-zones {
+		soc_thermal: soc-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&soc_temp>;
+
+			trips {
+				soc_passive: soc-passive {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_critical: soc-critical {
+					temperature = <115000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
+	sdio_pwrseq: sdio-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&gpio GPIOX_16 GPIO_ACTIVE_LOW>;
+		clocks = <&wifi32k>;
+		clock-names = "ext_clock";
+	};
+};
+
+/* RTL8821CS Bluetooth: 3-wire (H5) UART with RTS/CTS on GPIOX_8-11, as in the vendor DT */
+&uart_A {
+	status = "okay";
+	pinctrl-0 = <&uart_a_pins>, <&uart_a_cts_rts_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+
+	bluetooth: bluetooth {
+		compatible = "realtek,rtl8821cs-bt", "realtek,rtl8723bs-bt";
+		enable-gpios = <&gpio GPIOX_21 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&frddr_a {
+	status = "okay";
+};
+
+&toddr_a {
+	status = "okay";
+};
+
+&toddr_b {
+	status = "okay";
+};
+
+&tdmif_c {
+	pinctrl-0 = <&tdmc_sclk_pins>, <&tdmc_fs_pins>, <&tdmc_dout0_pins>, <&tdmc_din1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&tdmout_c {
+	status = "okay";
+};
+
+&toddr_c {
+	status = "okay";
+};
+
+&tdmif_b {
+	pinctrl-0 = <&mclk_b_pins>, <&tdmb_sclk_pins>, <&tdmb_fs_pins>, <&tdmb_din1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&tdmin_b {
+	status = "okay";
+};
+
+&tdmin_lb {
+	status = "okay";
+};
+
+&audio {
+	/* Loopback combiner A (not described in meson-axg.dtsi) */
+	lb_a: audio-controller@2c0 {
+		compatible = "amlogic,axg-loopback";
+		reg = <0x0 0x2c0 0x0 0x34>;
+		sound-name-prefix = "LB_A";
+		clocks = <&clkc_audio AUD_CLKID_LOOPBACK>;
+		clock-names = "pclk";
+	};
+};
+
+&pdm {
+	pinctrl-0 = <&pdm_dclk_a14_pins>, <&pdm_din0_pins>, <&pdm_din1_pins>, <&pdm_din2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&clkc_audio {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+	pinctrl-0 = <&i2c1_z_pins>;
+	pinctrl-names = "default";
+	clock-frequency = <400000>;
+
+	tas5805m: audio-codec@2c {
+		compatible = "ti,tas5805m";
+		reg = <0x2c>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "SPK";
+		pdn-gpios = <&gpio GPIOZ_6 GPIO_ACTIVE_HIGH>;
+		/* speaker EQ/DRC from the vendor kernel (tools/extract-tas5805.py), built into the kernel */
+		ti,dsp-config-name = "lx06";
+	};
+};
+
+&i2c_AO {
+	status = "okay";
+	pinctrl-0 = <&i2c_ao_sck_10_pins>, <&i2c_ao_sda_11_pins>;
+	pinctrl-names = "default";
+	clock-frequency = <400000>;
+
+	/* 18 RGB LEDs on a 6x9 matrix; LED n = R/G/B at n*3+0/1/2 of the vendor driver's order, mapped
+	 * from its PWM register table (row * 12 + column) to aw200xx LED numbers (row * 9 + column). */
+	led-controller@3a {
+		compatible = "awinic,aw20054";
+		reg = <0x3a>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		enable-gpios = <&gpio GPIOZ_3 GPIO_ACTIVE_HIGH>;
+
+		led@18 {
+			reg = <24>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <0>;
+		};
+		led@19 {
+			reg = <25>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <0>;
+		};
+		led@1a {
+			reg = <26>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <0>;
+		};
+		led@f {
+			reg = <15>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <1>;
+		};
+		led@10 {
+			reg = <16>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <1>;
+		};
+		led@11 {
+			reg = <17>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <1>;
+		};
+		led@6 {
+			reg = <6>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <2>;
+		};
+		led@7 {
+			reg = <7>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <2>;
+		};
+		led@8 {
+			reg = <8>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <2>;
+		};
+		led@2d {
+			reg = <45>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <3>;
+		};
+		led@2e {
+			reg = <46>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <3>;
+		};
+		led@2f {
+			reg = <47>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <3>;
+		};
+		led@24 {
+			reg = <36>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <4>;
+		};
+		led@25 {
+			reg = <37>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <4>;
+		};
+		led@26 {
+			reg = <38>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <4>;
+		};
+		led@1b {
+			reg = <27>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <5>;
+		};
+		led@1c {
+			reg = <28>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <5>;
+		};
+		led@1d {
+			reg = <29>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <5>;
+		};
+		led@12 {
+			reg = <18>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <6>;
+		};
+		led@13 {
+			reg = <19>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <6>;
+		};
+		led@14 {
+			reg = <20>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <6>;
+		};
+		led@9 {
+			reg = <9>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <7>;
+		};
+		led@a {
+			reg = <10>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <7>;
+		};
+		led@b {
+			reg = <11>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <7>;
+		};
+		led@0 {
+			reg = <0>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <8>;
+		};
+		led@1 {
+			reg = <1>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <8>;
+		};
+		led@2 {
+			reg = <2>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <8>;
+		};
+		led@30 {
+			reg = <48>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <9>;
+		};
+		led@31 {
+			reg = <49>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <9>;
+		};
+		led@32 {
+			reg = <50>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <9>;
+		};
+		led@27 {
+			reg = <39>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <10>;
+		};
+		led@28 {
+			reg = <40>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <10>;
+		};
+		led@29 {
+			reg = <41>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <10>;
+		};
+		led@1e {
+			reg = <30>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <11>;
+		};
+		led@1f {
+			reg = <31>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <11>;
+		};
+		led@20 {
+			reg = <32>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <11>;
+		};
+		led@15 {
+			reg = <21>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <12>;
+		};
+		led@16 {
+			reg = <22>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <12>;
+		};
+		led@17 {
+			reg = <23>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <12>;
+		};
+		led@c {
+			reg = <12>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <13>;
+		};
+		led@d {
+			reg = <13>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <13>;
+		};
+		led@e {
+			reg = <14>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <13>;
+		};
+		led@3 {
+			reg = <3>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <14>;
+		};
+		led@4 {
+			reg = <4>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <14>;
+		};
+		led@5 {
+			reg = <5>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <14>;
+		};
+		led@33 {
+			reg = <51>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <15>;
+		};
+		led@34 {
+			reg = <52>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <15>;
+		};
+		led@35 {
+			reg = <53>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <15>;
+		};
+		led@2a {
+			reg = <42>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <16>;
+		};
+		led@2b {
+			reg = <43>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <16>;
+		};
+		led@2c {
+			reg = <44>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <16>;
+		};
+		led@21 {
+			reg = <33>;
+			color = <LED_COLOR_ID_RED>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <17>;
+		};
+		led@22 {
+			reg = <34>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <17>;
+		};
+		led@23 {
+			reg = <35>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = "ring";
+			led-max-microamp = <9780>;
+			function-enumerator = <17>;
+		};
+	};
+};
+
+/*
+ * The IR blaster makes the carrier in hardware. gpio-ir-tx would do it in software with interrupts off for
+ * some hundred ms. Not in meson-axg.dtsi; the older block at 0xc0, see kernel patch 0010. Nothing answers
+ * at 0x14c, where G12A has it: an external abort.
+ */
+&aobus {
+	ir-tx@c0 {
+		compatible = "amlogic,meson-axg-ir-tx";
+		reg = <0x0 0xc0 0x0 0xc>;
+		clocks = <&clkc_AO CLKID_AO_IR_BLASTER>, <&xtal>;
+		clock-names = "sysclk", "xtal";
+		pinctrl-0 = <&remote_output_ao_pins>;
+		pinctrl-names = "default";
+	};
+};
+
+&pinctrl_aobus {
+	remote_output_ao_pins: remote-output-ao {
+		mux {
+			groups = "remote_out_ao";
+			function = "remote_out_ao";
+			bias-disable;
+		};
+	};
+};
+
+&ir {
+	status = "okay";
+	pinctrl-0 = <&remote_input_ao_pins>;
+	pinctrl-names = "default";
+};
+
+&saradc {
+	status = "okay";
+	vref-supply = <&vddio_1v8>;
+	amlogic,ao-secure = <&sec_AO>;
+};
+
+&gpio {
+	/* IR receiver supply (vendor "rx_power"), kept on; low = powered (measured: no receiver interrupts
+	 * with the pin high, edges with it low) */
+	ir-rx-power-hog {
+		gpio-hog;
+		gpios = <GPIOZ_5 GPIO_ACTIVE_LOW>;
+		output-high;
+		line-name = "ir-rx-power";
+	};
+};
+
+&pwm_ab {
+	status = "okay";
+	pinctrl-0 = <&pwm_a_x20_pins>;
+	pinctrl-names = "default";
+};
+
+/*
+ * RTL8821CS Wi-Fi, UHS-I SDR50 at 100MHz with 1.8V I/O, same operating point as the vendor kernel
+ * (its sd_emmc_b CLOCK/ADJUST registers: fclk_div2/10, resampling enabled with a tuned delay).
+ * Plain 50MHz high speed with mainline's fixed sampling phase got CMD52 CRC errors; in UHS mode
+ * meson-gx-mmc tunes the resampling point instead.
+ */
+&sd_emmc_b {
+	status = "okay";
+	pinctrl-0 = <&sdio_pins>;
+	pinctrl-1 = <&sdio_clk_gate_pins>;
+	pinctrl-names = "default", "clk-gate";
+
+	bus-width = <4>;
+	cap-sd-highspeed;
+	sd-uhs-sdr50;
+	max-frequency = <100000000>;
+	non-removable;
+	disable-wp;
+	keep-power-in-suspend;
+
+	mmc-pwrseq = <&sdio_pwrseq>;
+	vmmc-supply = <&vcc_3v3>;
+	vqmmc-supply = <&vddio_1v8>;
+};
+
+/*
+ * Debug UART: U-Boot only (enabled in the -u-boot.dtsi). Linux has its console on USB, so the console=ttyAML0 and
+ * earlycon of U-Boot's command line find nothing here. To get the Linux serial console back, set this to "okay",
+ * add chosen/stdout-path = "serial0:115200n8" and a ttyAML0 getty in the overlay's inittab.
+ */
+&uart_AO {
+	status = "disabled";
+	pinctrl-0 = <&uart_ao_a_pins>;
+	pinctrl-names = "default";
+};
+
+&nfc {
+	status = "okay";
+
+	nand@0 {
+		reg = <0>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* no on-flash BBT: mainline scans OOB markers at runtime */
+		nand-ecc-strength = <8>;
+		nand-ecc-step-size = <512>;
+		/*
+		 * Vendor (Amlogic) format: BCH8 over 512-byte steps, 2 user + 14
+		 * parity bytes per step. OOB user byte 0 doubles as the standard
+		 * bad-block marker (0xff on good blocks). Do not change: it must
+		 * match what the vendor U-Boot/kernel wrote.
+		 */
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			bootloader@0 {
+				label = "bootloader";
+				reg = <0x0 0x200000>;
+				read-only;
+			};
+			reserved@200000 {
+				/* vendor bbt (blk 20-23), env (24-31), key (32-39), dtb (40-43) */
+				label = "reserved";
+				reg = <0x200000 0x600000>;
+				read-only;
+			};
+			tpl@800000 {
+				label = "tpl";
+				reg = <0x800000 0x800000>;
+				read-only;
+			};
+			boot0@1000000 {
+				/* slot A FIT (kernel + DTB) at 0; writable for in-place updates from slot A (lx06-update) */
+				label = "boot0";
+				reg = <0x1000000 0x500000>;
+			};
+			boot1@1600000 {
+				label = "boot1";
+				reg = <0x1600000 0x600000>;
+			};
+			system0@1c00000 {
+				/* ubi0: one SquashFS root at volume ID 0 */
+				label = "system0";
+				reg = <0x1c00000 0x2800000>;
+			};
+
+			/* Keep partition order (mtd6 for fw_env.config). Two copies x 4 blocks. */
+			env@1500000 {
+				label = "env";
+				reg = <0x1500000 0x100000>;
+			};
+			system1@4400000 {
+				/* two factory bad blocks at 0x6000000, 0x6140000 */
+				label = "system1";
+				reg = <0x4400000 0x2840000>;
+			};
+			data@6c40000 {
+				/* UBIFS shared by both slots, see S00data */
+				label = "data";
+				reg = <0x6c40000 0x13c0000>;
+			};
+		};
+	};
+};
+
+/*
+ * Micro-USB port: the SoC's OTG port, data only (it does not power the board), always a device. Linux runs a CDC-ACM
+ * console on the dwc2 controller (lx06.bconf, lx06.fragment), U-Boot's rescue mode fastboot. The dwc3 host is unused.
+ */
+&usb {
+	dr_mode = "peripheral";
+};
+
+&dwc3 {
+	status = "disabled";
+};

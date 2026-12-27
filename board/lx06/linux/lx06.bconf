@@ -1,0 +1,9 @@
+# Built into the kernel (CONFIG_BOOT_CONFIG_EMBED); "kernel" keys go in front of U-Boot's command line.
+kernel {
+	# The first one to register becomes /dev/console: ttynull, which never blocks. ttyGS0 (USB) gets the kernel log.
+	console = ttynull, ttyGS0
+	# init scripts log to /dev/kmsg (inittab): no rate limit
+	printk.devkmsg = on
+	g_serial.iManufacturer = lx06
+	g_serial.iProduct = console
+}

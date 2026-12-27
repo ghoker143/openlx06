@@ -1,0 +1,8 @@
+config BR2_PACKAGE_LX06_IR
+	bool "lx06-ir"
+	depends on BR2_PACKAGE_LX06_MIOT
+	select BR2_PACKAGE_CJSON
+	help
+	  Infrared for the Mi Home remotes (miIO.ir_play / ir_play_batch
+	  from the cloud), sent with the kernel's LIRC interface
+	  (gpio-ir-tx).

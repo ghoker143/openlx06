@@ -1,0 +1,98 @@
+#!/bin/sh
+# Update the inactive physical slot. Only complete A/B bundles are accepted.
+#   lx06-update [-n|-r] BUNDLE    BUNDLE = lx06-update.tar, or - for stdin
+#   -n   check bundle, layout and capacity without touching flash
+#   -r   reboot after verifying both images and arming a single trial boot
+set -eu
+mode=install
+case ${1:-} in -n) mode=check; shift ;; -r) mode=reboot; shift ;; esac
+[ $# = 1 ] || { sed -n '2,5s/^# //p' "$0" >&2; exit 2; }
+die() { echo "lx06-update: $*" >&2; exit 1; }
+size() { wc -c < "$1"; }
+magic() { head -c 4 "$1" | hexdump -e '4/1 "%02x"'; }
+exec 9>/run/lx06-update.lock
+flock -n 9 || die 'another update is running'
+
+# Cross-check U-Boot's selection against the kernel's actual attached root.
+grep -qw 'lx06\.ab=1' /proc/cmdline || die 'A/B bootloader required'
+grep -qw 'root=/dev/ubiblock0_0' /proc/cmdline || die 'unexpected root device'
+cur=$(sed -n 's/.*rauc\.slot=\([AB]\).*/\1/p' /proc/cmdline)
+case "$cur:$(cat /sys/class/ubi/ubi0/mtd_num)" in
+	A:5) next=B; boot=4; sys=7; index=1; fit_mib=6; pebs=322 ;;
+	B:7) next=A; boot=3; sys=5; index=0; fit_mib=5; pebs=320 ;;
+	*) die 'slot and mounted system partition disagree' ;;
+esac
+grep -q '^ubi1:data /data ubifs rw,' /proc/mounts || die 'shared data unavailable'
+[ "$(cat /sys/class/ubi/ubi1/mtd_num)" = 8 ] || die 'wrong data partition'
+[ ! -d /sys/class/ubi/ubi2 ] || die 'ubi2 already in use'
+for f in /sys/class/ubi/ubi*/mtd_num; do
+	[ "$(cat "$f")" != "$sys" ] || die 'target system already attached'
+done
+partition() {
+	d=/sys/class/mtd/mtd$1
+	[ "$(cat "$d/name")" = "$2" ] && [ "$(cat "$d/offset")" = "$3" ] &&
+		[ "$(cat "$d/size")" = "$4" ] && [ "$(cat "$d/erasesize")" = 131072 ] &&
+		[ "$(( $(cat "$d/flags") & 1024 ))" -ne 0 ] || die "unexpected or read-only mtd$1"
+}
+partition 6 env $((0x1500000)) 1048576
+partition "$boot" boot$index $((0x1000000 + index * 0x600000)) $((fit_mib * 1048576))
+partition "$sys" system$index $((0x1c00000 + index * 0x2800000)) $((pebs * 131072))
+[ "$(fw_printenv -n "BOOT_${cur}_LEFT")" = 3 ] || die 'running slot not marked good'
+
+W=$(mktemp -d /tmp/lx06-update.XXXXXX)
+attached=0
+cleanup() {
+	if [ "$attached" = 1 ]; then ubidetach -m "$sys" || true; fi
+	rm -rf "$W"
+}
+trap cleanup EXIT
+if [ "$1" = - ]; then tar -xf - -C "$W"; else tar -xf "$1" -C "$W"; fi
+cd "$W"
+for f in SHA256SUMS layout rootfs.squashfs boot.itb; do
+	[ -f "$f" ] && [ ! -L "$f" ] || die "missing or invalid $f"
+done
+[ "$(cat layout)" = lx06-ab-v1 ] || die 'incompatible NAND layout'
+sha256sum layout boot.itb rootfs.squashfs | cmp - SHA256SUMS || die 'checksum mismatch'
+[ "$(magic boot.itb)" = d00dfeed ] && [ "$(magic rootfs.squashfs)" = 68737173 ] || die 'invalid FIT or SquashFS'
+fit_size=$(size boot.itb)
+root_size=$(size rootfs.squashfs)
+good_boot=$((fit_mib * 8 - $(cat "/sys/class/mtd/mtd$boot/bad_blocks")))
+good_sys=$((pebs - $(cat "/sys/class/mtd/mtd$sys/bad_blocks")))
+[ "$fit_size" -le $((good_boot * 131072)) ] || die 'FIT too large'
+[ "$root_size" -le $(((good_sys - 24) * 126976)) ] || die 'rootfs too large'
+echo "slot $cur -> $next: boot$index (mtd$boot), system$index (mtd$sys), $good_sys good blocks"
+[ "$mode" != check ] || exit 0
+
+# Invalidate the destination before the first erase. A power cut at any point
+# up to the final env commit leaves the running, known-good pair selected.
+printf 'BOOT_ORDER %s %s\nBOOT_%s_LEFT 0\n' "$cur" "$next" "$next" > 'env'
+fw_setenv -s env
+[ "$(fw_printenv -n BOOT_${next}_LEFT)" = 0 ] || die 'cannot disable destination'
+ubiattach -m "$sys" -d 2
+attached=1
+ubi=/sys/class/ubi/ubi2
+[ "$(cat "$ubi/mtd_num")" = "$sys" ] || die 'unexpected UBI device'
+if [ "$(cat "$ubi/volumes_count")" = 0 ]; then
+	ubimkvol /dev/ubi2 -n 0 -N rootfs -m
+fi
+[ "$(cat "$ubi/volumes_count")" = 1 ] && [ "$(cat /sys/class/ubi/ubi2_0/name)" = rootfs ] ||
+	die 'expected one rootfs volume at ID 0'
+if [ "$(cat "$ubi/avail_eraseblocks")" -gt 0 ]; then ubirsvol /dev/ubi2 -n 0 -S 0; fi
+[ "$root_size" -le "$(cat /sys/class/ubi/ubi2_0/data_bytes)" ] || die 'rootfs does not fit'
+ubiupdatevol /dev/ubi2_0 rootfs.squashfs
+head -c "$root_size" /dev/ubi2_0 | cmp - rootfs.squashfs || die 'rootfs read-back mismatch'
+ubidetach -m "$sys"
+attached=0
+echo "system$index verified"
+
+# A's mtd3 ends at the start of env. Read with the same bad-block skipping
+# as nandwrite and U-Boot, including when the FIT spans a bad eraseblock.
+flash_erase -q /dev/mtd$boot 0 0
+nandwrite -q -p /dev/mtd$boot boot.itb
+nanddump -q --bb=skipbad /dev/mtd$boot | head -c "$fit_size" | cmp - boot.itb || die 'FIT read-back mismatch'
+echo "boot$index verified"
+printf 'BOOT_ORDER %s %s\nBOOT_%s_LEFT 1\n' "$next" "$cur" "$next" > 'env'
+fw_setenv -s env
+sync
+echo "next boot: slot $next once, fallback $cur"
+if [ "$mode" = reboot ]; then cd /; cleanup; trap - EXIT; reboot; fi

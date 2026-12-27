@@ -1,0 +1,22 @@
+#!/bin/sh
+# lx06-bt: classic Bluetooth speaker switch/status for the Mi Home app (package/lx06-bt).
+# The controller stays owned by the kernel; lx06-bt only uses the management channel.
+
+DAEMON=/usr/sbin/lx06-bt
+PIDFILE=/run/lx06-bt.pid
+
+case "$1" in
+start)
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "bt: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

@@ -1,0 +1,648 @@
+From 5f938bd0a80e9d2d7e93d7ef4d3b2f77ca5a3646 Mon Sep 17 00:00:00 2001
+From: ghoker143 <ghoker51@protonmail.com>
+Date: Thu, 17 Dec 2026 11:09:32 +0000
+Subject: [PATCH] feat(amlogic): vendor-compatible secure storage for axg
+
+Vendor (4.9) kernels read unifykeys (MAC addresses, device ids) through
+the Amlogic secure-storage SiP calls (0x82000023-27, 0x82000060-6c).
+BL33 hands BL31 the NAND key area ("AMLSECURITY" blob) once per boot;
+BL31 decrypts it (AES-256-CBC, key derived from efuse[4..16) and a
+vendor constant passed in as AML_STORAGE_KDF), checks every item's
+sha256 and serves read-only lookups. Write/remove are refused.
+
+Upstream: not submitted
+---
+ plat/amlogic/axg/platform.mk              |  14 +
+ plat/amlogic/common/aml_sip_svc.c         |   7 +
+ plat/amlogic/common/aml_storage.c         | 533 ++++++++++++++++++++++
+ plat/amlogic/common/include/aml_storage.h |  31 ++
+ 4 files changed, 585 insertions(+)
+ create mode 100644 plat/amlogic/common/aml_storage.c
+ create mode 100644 plat/amlogic/common/include/aml_storage.h
+
+diff --git a/plat/amlogic/axg/platform.mk b/plat/amlogic/axg/platform.mk
+index b25f2c1..d327d65 100644
+--- a/plat/amlogic/axg/platform.mk
++++ b/plat/amlogic/axg/platform.mk
+@@ -70,6 +70,20 @@ AML_USE_ATOS			:= 0
+ $(call assert_boolean,AML_USE_ATOS)
+ $(eval $(call add_define,AML_USE_ATOS))
+ 
++# Vendor-compatible secure storage (unifykeys) for vendor kernels. AML_STORAGE_KDF = 48 hex chars
++# (20-byte key suffix || 4-byte IV suffix) taken from the vendor BL31; without it, decryption fails
++# at runtime and every key lookup returns "not found".
++AML_STORAGE			?= 1
++AML_STORAGE_KDF			?=
++$(call assert_boolean,AML_STORAGE)
++$(eval $(call add_define,AML_STORAGE))
++ifeq (${AML_STORAGE},1)
++BL31_SOURCES			+=	${AML_PLAT_COMMON}/aml_storage.c
++ifneq (${AML_STORAGE_KDF},)
++$(eval $(call add_define_val,AML_STORAGE_KDF,'"${AML_STORAGE_KDF}"'))
++endif
++endif
++
+ # Verify build config
+ # -------------------
+ 
+diff --git a/plat/amlogic/common/aml_sip_svc.c b/plat/amlogic/common/aml_sip_svc.c
+index ab4c015..22a514c 100644
+--- a/plat/amlogic/common/aml_sip_svc.c
++++ b/plat/amlogic/common/aml_sip_svc.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ 
+ #include "aml_private.h"
++#include "aml_storage.h"
+ 
+ struct aml_cpu_info {
+ 	uint32_t version;
+@@ -80,6 +81,12 @@ static uintptr_t aml_sip_handler(uint32_t smc_fid,
+ 	case AML_SM_GET_CHIP_ID:
+ 		SMC_RET1(handle, aml_sip_get_chip_id(x1));
+ 
++#if defined(AML_STORAGE) && AML_STORAGE
++	case AML_SM_STORAGE_IN_BASE ... AML_SM_STORAGE_SIZE:
++	case AML_SM_STORAGE_QUERY ... AML_SM_STORAGE_VERSION:
++		SMC_RET1(handle, aml_storage_smc(smc_fid, x1, x2));
++#endif
++
+ 	default:
+ 		ERROR("BL31: Unhandled SIP SMC: 0x%08x\n", smc_fid);
+ 		break;
+diff --git a/plat/amlogic/common/aml_storage.c b/plat/amlogic/common/aml_storage.c
+new file mode 100644
+index 0000000..c3ed442
+--- /dev/null
++++ b/plat/amlogic/common/aml_storage.c
+@@ -0,0 +1,533 @@
++/*
++ * Amlogic "secure storage" SiP service, compatible with the vendor BL31.
++ *
++ * The vendor kernel (unifykey driver: /sys/class/unifykeys) and the vendor/mainline U-Boot talk to
++ * BL31 through these calls. BL33 reads the NAND key area (a 32KB "AMLSECURITY" blob) into the
++ * block buffer and hands it over once per boot with STORAGE_NOTIFY; BL31 decrypts it into secure
++ * memory and answers read-only queries by key name. Write/remove are refused (read-only store).
++ *
++ * Blob layout (reverse-engineered from the vendor BL31, verified against plaintext keys):
++ *   0x000  "AMLSECURITY\0", +0x10 u32 version, +0x14 u32 enctype
++ *   0x200  0x200 bytes AES-256-CBC: TLV {1, len, {2: body size}, {11: notify length}}
++ *   0x400  body (size rounded up to 16) AES-256-CBC: TLV {3, len, item...} per key
++ *          item: 4 namelen, 5 name, 6 size, 7 data, 8 type, 9 attr, 10 sha256(data)
++ *   TLV = u32 type, u32 len, len bytes. enctype 0: key = efuse[4..16) || K20, iv = efuse[4..16) || I4,
++ *   with K20/I4 constants from the vendor BL31 (AML_STORAGE_KDF, supplied at build time).
++ *
++ * Shared buffers (non-secure, inside AML_NS_SHARE_MEM): in 0x5000000, out 0x5040000,
++ * block 0x5080000, 0x40000 bytes each. Name-based calls take in = {u32 namelen, [u32 len,] name}.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include <stdint.h>
++#include <string.h>
++
++#include <common/debug.h>
++#include <lib/mmio.h>
++#include <platform_def.h>
++
++#include "aml_private.h"
++#include "aml_storage.h"
++
++#define STO_IN		(AML_NS_SHARE_MEM_BASE + 0x00000)
++#define STO_OUT		(AML_NS_SHARE_MEM_BASE + 0x40000)
++#define STO_BLOCK	(AML_NS_SHARE_MEM_BASE + 0x80000)
++#define STO_BUF_SIZE	0x40000
++
++#define RET_OK		0
++#define RET_EFAIL	1
++#define RET_EINVAL	2
++
++#define NAME_MAX_LEN	80
++#define MAX_KEYS	32
++#define BODY_MAX	0x4000
++
++struct sto_key {
++	char name[NAME_MAX_LEN];
++	uint32_t namelen;
++	uint32_t attr;		/* type 9: bit0 secure (not readable from NS), bit8 encrypted */
++	uint32_t type;		/* type 8 */
++	uint32_t size;
++	const uint8_t *data;
++	uint8_t sha[32];
++};
++
++static uint8_t sto_body[BODY_MAX] __aligned(16);
++static struct sto_key sto_keys[MAX_KEYS];
++static unsigned int sto_nkeys;
++static uint32_t sto_enctype;
++static int sto_loaded;
++
++/* ------------------------------------------------------------------------- AES-256 (decrypt) */
++
++static const uint8_t sbox[256] = {
++	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
++	0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
++	0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
++	0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
++	0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
++	0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
++	0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
++	0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
++	0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
++	0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
++	0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
++	0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
++	0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
++	0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
++	0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
++	0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
++};
++
++static uint8_t inv_sbox[256];
++
++static uint8_t xtime(uint8_t x)
++{
++	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
++}
++
++static uint8_t gmul(uint8_t a, uint8_t b)
++{
++	uint8_t r = 0;
++
++	while (b != 0U) {
++		if ((b & 1U) != 0U)
++			r ^= a;
++		a = xtime(a);
++		b >>= 1;
++	}
++	return r;
++}
++
++/* 15 round keys of 16 bytes */
++static void aes256_expand(const uint8_t key[32], uint8_t rk[240])
++{
++	uint8_t rcon = 1, t[4];
++	unsigned int i, j;
++
++	memcpy(rk, key, 32);
++	for (i = 8; i < 60; i++) {
++		memcpy(t, &rk[(i - 1) * 4], 4);
++		if ((i % 8) == 0) {
++			uint8_t u = t[0];
++
++			t[0] = sbox[t[1]] ^ rcon;
++			t[1] = sbox[t[2]];
++			t[2] = sbox[t[3]];
++			t[3] = sbox[u];
++			rcon = xtime(rcon);
++		} else if ((i % 8) == 4) {
++			for (j = 0; j < 4; j++)
++				t[j] = sbox[t[j]];
++		}
++		for (j = 0; j < 4; j++)
++			rk[i * 4 + j] = rk[(i - 8) * 4 + j] ^ t[j];
++	}
++}
++
++static void aes256_decrypt_block(const uint8_t rk[240], uint8_t s[16])
++{
++	uint8_t t[16];
++	int r;
++	unsigned int i, c;
++
++	for (i = 0; i < 16; i++)
++		s[i] ^= rk[14 * 16 + i];
++	for (r = 13; r >= 0; r--) {
++		/* InvShiftRows + InvSubBytes (state is column-major: s[4*col + row]) */
++		for (c = 0; c < 4; c++)
++			for (i = 0; i < 4; i++)
++				t[4 * ((c + i) % 4) + i] = inv_sbox[s[4 * c + i]];
++		for (i = 0; i < 16; i++)
++			s[i] = t[i] ^ rk[r * 16 + i];
++		if (r == 0)
++			break;
++		for (c = 0; c < 4; c++) {	/* InvMixColumns */
++			uint8_t *p = &s[4 * c], a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
++
++			p[0] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
++			p[1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
++			p[2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
++			p[3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
++		}
++	}
++}
++
++/* in place is fine (src == dst); len multiple of 16 */
++static void aes256_cbc_decrypt(const uint8_t key[32], const uint8_t iv[16],
++			       const uint8_t *src, uint8_t *dst, size_t len)
++{
++	uint8_t rk[240], prev[16], cur[16];
++	size_t o;
++	unsigned int i;
++
++	if (inv_sbox[0] != 0x52U) {	/* first use */
++		for (i = 0; i < 256; i++)
++			inv_sbox[sbox[i]] = (uint8_t)i;
++	}
++	aes256_expand(key, rk);
++	memcpy(prev, iv, 16);
++	for (o = 0; o < len; o += 16) {
++		memcpy(cur, src + o, 16);
++		memcpy(dst + o, cur, 16);
++		aes256_decrypt_block(rk, dst + o);
++		for (i = 0; i < 16; i++)
++			dst[o + i] ^= prev[i];
++		memcpy(prev, cur, 16);
++	}
++	memset(rk, 0, sizeof(rk));
++}
++
++/* ------------------------------------------------------------------------------- SHA-256 */
++
++static const uint32_t sha_k[64] = {
++	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++};
++
++#define ROR(x, n)	(((x) >> (n)) | ((x) << (32 - (n))))
++
++static void sha256_block(uint32_t h[8], const uint8_t *p)
++{
++	uint32_t w[64], a, b, c, d, e, f, g, k, t1, t2;
++	unsigned int i;
++
++	for (i = 0; i < 16; i++)
++		w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) |
++		       ((uint32_t)p[4 * i + 2] << 8) | p[4 * i + 3];
++	for (i = 16; i < 64; i++)
++		w[i] = (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10)) + w[i - 7] +
++		       (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 16];
++	a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; k = h[7];
++	for (i = 0; i < 64; i++) {
++		t1 = k + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + sha_k[i] + w[i];
++		t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
++		k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
++	}
++	h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
++}
++
++static void sha256(const uint8_t *data, size_t len, uint8_t out[32])
++{
++	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
++			  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
++	uint8_t blk[64];
++	size_t o = 0, r;
++	uint64_t bits = (uint64_t)len * 8U;
++	unsigned int i;
++
++	for (; len - o >= 64; o += 64)
++		sha256_block(h, data + o);
++	r = len - o;
++	memset(blk, 0, sizeof(blk));
++	memcpy(blk, data + o, r);
++	blk[r] = 0x80;
++	if (r >= 56) {
++		sha256_block(h, blk);
++		memset(blk, 0, sizeof(blk));
++	}
++	for (i = 0; i < 8; i++)
++		blk[63 - i] = (uint8_t)(bits >> (8 * i));
++	sha256_block(h, blk);
++	for (i = 0; i < 8; i++) {
++		out[4 * i] = (uint8_t)(h[i] >> 24);
++		out[4 * i + 1] = (uint8_t)(h[i] >> 16);
++		out[4 * i + 2] = (uint8_t)(h[i] >> 8);
++		out[4 * i + 3] = (uint8_t)h[i];
++	}
++}
++
++/* ------------------------------------------------------------------------------ key store */
++
++static uint32_t rd32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int hexval(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	return -1;
++}
++
++#ifndef AML_STORAGE_KDF
++#define AML_STORAGE_KDF	""
++#endif
++
++/* AML_STORAGE_KDF: 48 hex chars = K20 (20 bytes) || I4 (4 bytes) */
++static int sto_kdf(uint8_t key[32], uint8_t iv[16])
++{
++	static const char kdf[] = AML_STORAGE_KDF;
++	uint8_t c[24], e[12];
++	unsigned int i;
++
++	if (sizeof(kdf) != 49U)
++		return -1;
++	for (i = 0; i < 24; i++) {
++		int hi = hexval(kdf[2 * i]), lo = hexval(kdf[2 * i + 1]);
++
++		if (hi < 0 || lo < 0)
++			return -1;
++		c[i] = (uint8_t)((hi << 4) | lo);
++	}
++	if (aml_scpi_efuse_read(e, 4, 12) != 12U)
++		return -1;
++	memcpy(key, e, 12);
++	memcpy(key + 12, c, 20);
++	memcpy(iv, e, 12);
++	memcpy(iv + 12, c + 20, 4);
++	memset(e, 0, sizeof(e));
++	memset(c, 0, sizeof(c));
++	return 0;
++}
++
++static int sto_parse_item(const uint8_t *p, uint32_t len, struct sto_key *k)
++{
++	uint8_t sha[32];
++	const uint8_t *data = NULL;
++	uint32_t datalen = 0;
++	int have_sha = 0;
++
++	memset(k, 0, sizeof(*k));
++	while (len >= 8U) {
++		uint32_t t = rd32(p), l = rd32(p + 4);
++
++		if (l > len - 8U)
++			return -1;
++		p += 8;
++		len -= 8U;
++		switch (t) {
++		case 4:
++			if (l == 4U)
++				k->namelen = rd32(p);
++			break;
++		case 5:
++			if (l > NAME_MAX_LEN - 1U)
++				return -1;
++			memcpy(k->name, p, l);
++			break;
++		case 6:
++			if (l == 4U)
++				k->size = rd32(p);
++			break;
++		case 7:
++			data = p;
++			datalen = l;
++			break;
++		case 8:
++			if (l == 4U)
++				k->type = rd32(p);
++			break;
++		case 9:
++			if (l == 4U)
++				k->attr = rd32(p);
++			break;
++		case 10:
++			if (l != 32U)
++				return -1;
++			memcpy(k->sha, p, 32);
++			have_sha = 1;
++			break;
++		default:
++			break;
++		}
++		p += l;
++		len -= l;
++	}
++	if (k->namelen == 0U || k->namelen >= NAME_MAX_LEN || data == NULL ||
++	    k->size == 0U || k->size > datalen || !have_sha)
++		return -1;
++	k->name[k->namelen] = '\0';
++	k->data = data;
++	sha256(data, k->size, sha);
++	return memcmp(sha, k->sha, 32) == 0 ? 0 : -1;
++}
++
++/* STORAGE_NOTIFY(len): len must equal the length recorded in the blob header (0x7ffc on LX06) */
++static uint64_t sto_notify(uint32_t notify_len)
++{
++	const uint8_t *blk = (const uint8_t *)STO_BLOCK;
++	uint8_t key[32], iv[16], hdr[0x200];
++	uint32_t body = 0, hdrlen = 0, size, o;
++	const uint8_t *p;
++
++	if (sto_loaded) {
++		WARN("BL31: storage: already loaded\n");
++		return RET_EFAIL;
++	}
++	if (memcmp(blk, "AMLSECURITY", 12) != 0) {
++		WARN("BL31: storage: no AMLSECURITY blob\n");
++		return RET_EFAIL;
++	}
++	if (rd32(blk + 0x14) != 0U || sto_kdf(key, iv) != 0) {
++		WARN("BL31: storage: unsupported enctype %u or no KDF\n", rd32(blk + 0x14));
++		return RET_EFAIL;
++	}
++
++	aes256_cbc_decrypt(key, iv, blk + 0x200, hdr, sizeof(hdr));
++	if (rd32(hdr) == 1U && rd32(hdr + 4) <= sizeof(hdr) - 8U) {
++		uint32_t len = rd32(hdr + 4);
++
++		for (p = hdr + 8; len >= 12U; ) {
++			uint32_t t = rd32(p), l = rd32(p + 4);
++
++			if (l > len - 8U)
++				break;
++			if (t == 2U && l == 4U)
++				body = rd32(p + 8);
++			if (t == 11U && l == 4U)
++				hdrlen = rd32(p + 8);
++			p += 8U + l;
++			len -= 8U + l;
++		}
++	}
++	memset(hdr, 0, sizeof(hdr));
++	if (body == 0U || body > BODY_MAX || hdrlen != notify_len) {
++		WARN("BL31: storage: bad header (body 0x%x, len 0x%x/0x%x)\n", body, hdrlen, notify_len);
++		memset(key, 0, sizeof(key));
++		return RET_EFAIL;
++	}
++
++	size = (body + 15U) & ~15U;
++	aes256_cbc_decrypt(key, iv, blk + 0x400, sto_body, size);
++	memset(key, 0, sizeof(key));
++	memset(iv, 0, sizeof(iv));
++
++	sto_nkeys = 0;
++	for (o = 0; o + 8U <= body && sto_nkeys < MAX_KEYS; ) {
++		uint32_t t = rd32(sto_body + o), l = rd32(sto_body + o + 4);
++
++		if (t != 3U || l > body - o - 8U)
++			break;
++		if (sto_parse_item(sto_body + o + 8, l, &sto_keys[sto_nkeys]) == 0)
++			sto_nkeys++;
++		else
++			WARN("BL31: storage: bad item at 0x%x\n", o);
++		o += 8U + l;
++	}
++	sto_enctype = rd32(blk + 0x14);
++	sto_loaded = 1;
++	NOTICE("BL31: storage: %u keys\n", sto_nkeys);
++	return RET_OK;
++}
++
++/* in = {u32 namelen, ...}; name follows at in + name_off. Returns the key or NULL. */
++static const struct sto_key *sto_find(uint32_t name_off, uint64_t *err)
++{
++	const uint8_t *in = (const uint8_t *)STO_IN;
++	uint32_t namelen = rd32(in);
++	char name[NAME_MAX_LEN];
++	unsigned int i;
++
++	if (namelen >= NAME_MAX_LEN) {
++		*err = RET_EINVAL;
++		return NULL;
++	}
++	memcpy(name, in + name_off, namelen);
++	for (i = 0; i < sto_nkeys; i++) {
++		if (sto_keys[i].namelen == namelen && memcmp(sto_keys[i].name, name, namelen) == 0)
++			return &sto_keys[i];
++	}
++	*err = RET_EFAIL;
++	return NULL;
++}
++
++static void wr32(uintptr_t a, uint32_t v)
++{
++	*(volatile uint32_t *)a = v;
++}
++
++uint64_t aml_storage_smc(uint32_t fid, uint64_t x1, uint64_t x2)
++{
++	const struct sto_key *k;
++	uint64_t err = RET_OK;
++
++	switch (fid) {
++	case AML_SM_STORAGE_IN_BASE:
++		return STO_IN;
++	case AML_SM_STORAGE_OUT_BASE:
++		return STO_OUT;
++	case AML_SM_STORAGE_BLOCK_BASE:
++		return STO_BLOCK;
++	case AML_SM_STORAGE_SIZE:
++		return STO_BUF_SIZE;
++	case AML_SM_STORAGE_NOTIFY:
++		return sto_notify((uint32_t)x1);
++	case AML_SM_STORAGE_SET_ENCTYPE:
++		return RET_OK;	/* the blob header decides */
++	case AML_SM_STORAGE_GET_ENCTYPE:
++		return sto_enctype;
++	case AML_SM_STORAGE_VERSION:
++		return 1;
++
++	case AML_SM_STORAGE_QUERY:	/* out = exists */
++		k = sto_find(4, &err);
++		if (err == RET_EINVAL)
++			return err;
++		wr32(STO_OUT, k != NULL ? 1U : 0U);
++		return RET_OK;
++	case AML_SM_STORAGE_TELL:	/* out = size */
++		k = sto_find(4, &err);
++		if (k == NULL)
++			return err;
++		wr32(STO_OUT, k->size);
++		return RET_OK;
++	case AML_SM_STORAGE_STATUS:	/* out = attr & (secure | encrypted) */
++		k = sto_find(4, &err);
++		if (k == NULL)
++			return err;
++		wr32(STO_OUT, k->attr & 0x101U);
++		return RET_OK;
++	case AML_SM_STORAGE_VERIFY:	/* out = sha256(data) */
++		k = sto_find(4, &err);
++		if (k == NULL)
++			return err;
++		memcpy((void *)STO_OUT, k->sha, 32);
++		return RET_OK;
++	case AML_SM_STORAGE_READ: {	/* in = {namelen, buflen, name}; out = {readlen, data} */
++		uint32_t len = rd32((const uint8_t *)STO_IN + 4);
++
++		k = sto_find(8, &err);
++		if (k == NULL)
++			return err;
++		if ((k->attr & 1U) != 0U)
++			return RET_EFAIL;	/* secure keys never leave BL31 */
++		if (len > k->size)
++			len = k->size;
++		if (len > STO_BUF_SIZE - 4U)
++			len = STO_BUF_SIZE - 4U;
++		wr32(STO_OUT, len);
++		memcpy((void *)(STO_OUT + 4), k->data, len);
++		return RET_OK;
++	}
++	case AML_SM_STORAGE_LIST: {	/* out = {total, "name\0name\0..."} */
++		uint8_t *out = (uint8_t *)(STO_OUT + 4);
++		uint32_t total = 0;
++		unsigned int i;
++
++		for (i = 0; i < sto_nkeys; i++) {
++			memcpy(out + total, sto_keys[i].name, sto_keys[i].namelen);
++			total += sto_keys[i].namelen;
++			out[total++] = '\0';
++		}
++		wr32(STO_OUT, total);
++		return RET_OK;
++	}
++	case AML_SM_STORAGE_WRITE:
++	case AML_SM_STORAGE_REMOVE:
++	default:
++		return RET_EFAIL;
++	}
++}
+diff --git a/plat/amlogic/common/include/aml_storage.h b/plat/amlogic/common/include/aml_storage.h
+new file mode 100644
+index 0000000..8aa9f59
+--- /dev/null
++++ b/plat/amlogic/common/include/aml_storage.h
+@@ -0,0 +1,31 @@
++/*
++ * Amlogic secure storage SiP calls (vendor BL31 compatible), see aml_storage.c.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef AML_STORAGE_H
++#define AML_STORAGE_H
++
++#include <stdint.h>
++
++#define AML_SM_STORAGE_IN_BASE		U(0x82000023)
++#define AML_SM_STORAGE_OUT_BASE		U(0x82000024)
++#define AML_SM_STORAGE_BLOCK_BASE	U(0x82000025)
++#define AML_SM_STORAGE_SIZE		U(0x82000027)
++#define AML_SM_STORAGE_QUERY		U(0x82000060)
++#define AML_SM_STORAGE_READ		U(0x82000061)
++#define AML_SM_STORAGE_WRITE		U(0x82000062)
++#define AML_SM_STORAGE_TELL		U(0x82000063)
++#define AML_SM_STORAGE_VERIFY		U(0x82000064)
++#define AML_SM_STORAGE_STATUS		U(0x82000065)
++#define AML_SM_STORAGE_LIST		U(0x82000067)
++#define AML_SM_STORAGE_REMOVE		U(0x82000068)
++#define AML_SM_STORAGE_NOTIFY		U(0x82000069)
++#define AML_SM_STORAGE_SET_ENCTYPE	U(0x8200006A)
++#define AML_SM_STORAGE_GET_ENCTYPE	U(0x8200006B)
++#define AML_SM_STORAGE_VERSION		U(0x8200006C)
++
++uint64_t aml_storage_smc(uint32_t fid, uint64_t x1, uint64_t x2);
++
++#endif /* AML_STORAGE_H */

@@ -1,0 +1,307 @@
+From: lx06-os
+Subject: [PATCH] firmware: meson: add read-only secure storage (unifykey) driver
+
+Amlogic bootloaders hand the NAND/eMMC key area ("unifykeys": serial
+number, MAC addresses, ...) to BL31, which serves name-based queries
+through SiP calls and two fixed non-secure buffers. Vendor kernels use
+this to fetch e.g. the Wi-Fi MAC address. Add a small driver that lists
+the keys once at probe and exposes each non-secure one read-only in
+sysfs. Secure keys are refused by BL31 and simply skipped.
+
+Boot firmware usually provides the Bluetooth controller's public
+address as "local-bd-address"; the LX06 U-Boot cannot look unifykeys up
+by name, so the driver copies key "mac_bt" into the node behind the
+"bluetooth0" alias. It registers at subsys_initcall for that reason.
+
+Upstream: not submitted
+---
+--- a/drivers/firmware/meson/Kconfig	2026-12-17 14:09:26.191480904 +0000
++++ b/drivers/firmware/meson/Kconfig	2026-12-17 14:09:26.193728943 +0000
+@@ -9,3 +9,13 @@
+ 	depends on ARM64_4K_PAGES
+ 	help
+ 	  Say y here to enable the Amlogic secure monitor driver
++
++config MESON_SECURE_STORAGE
++	tristate "Amlogic secure storage (unifykey) reader"
++	depends on ARCH_MESON || COMPILE_TEST
++	depends on HAVE_ARM_SMCCC
++	help
++	  Read-only access to the "unifykey" secure storage that Amlogic
++	  bootloaders hand to BL31 (device serial, MAC addresses, ...).
++	  Each non-secure key appears under
++	  /sys/devices/platform/<node>/keys/<name>.
+--- a/drivers/firmware/meson/Makefile	2026-12-17 14:09:26.191506378 +0000
++++ b/drivers/firmware/meson/Makefile	2026-12-17 14:09:26.193398684 +0000
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MESON_SM) +=	meson_sm.o
++obj-$(CONFIG_MESON_SECURE_STORAGE) +=	meson_storage.o
+--- a/drivers/firmware/meson/meson_storage.c	1970-01-01 00:00:00.000000000 +0000
++++ b/drivers/firmware/meson/meson_storage.c	1970-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Read-only access to the Amlogic "unifykey" secure storage kept by BL31.
++ *
++ * The bootloader hands the NAND key area to BL31 (SiP call 0x82000069); BL31 decrypts it and
++ * answers name-based queries through two fixed non-secure buffers. This driver lists the keys
++ * once at probe, caches the non-secure ones (BL31 refuses to return secure keys) and exposes
++ * each as /sys/devices/platform/<node>/keys/<name>.
++ *
++ * Boot firmware normally fills in the Bluetooth controller's "local-bd-address"; ours cannot look keys up by
++ * name, so this driver does it: key "mac_bt" goes into the node behind the "bluetooth0" alias. It registers
++ * at subsys_initcall so that this happens before the controller is set up (device_initcall).
++ *
++ * Protocol (vendor BL31 and lx06-os TF-A):
++ *   0x82000023/24 -> physical address of the input/output buffer, 0x82000027 -> buffer size
++ *   LIST   0x82000067: out = {u32 total, "name\0name\0..."}
++ *   STATUS 0x82000065: in = {u32 namelen, name}, out = {u32 attr}; bit 0 = secure
++ *   READ   0x82000061: in = {u32 namelen, u32 buflen, name}, out = {u32 readlen, data}
++ *   return value 0 = ok, 1 = failure, 2 = bad argument
++ */
++#include <linux/arm-smccc.h>
++#include <linux/hex.h>
++#include <linux/io.h>
++#include <linux/etherdevice.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/unaligned.h>
++
++#define SM_STORAGE_IN_BASE	0x82000023
++#define SM_STORAGE_OUT_BASE	0x82000024
++#define SM_STORAGE_SIZE		0x82000027
++#define SM_STORAGE_READ		0x82000061
++#define SM_STORAGE_STATUS	0x82000065
++#define SM_STORAGE_LIST		0x82000067
++
++#define KEY_NAME_MAX		80
++#define KEY_ATTR_SECURE		BIT(0)
++#define MAX_KEYS		64
++
++struct meson_storage_key {
++	struct bin_attribute attr;
++	char name[KEY_NAME_MAX];
++	void *data;
++};
++
++struct meson_storage {
++	void *in, *out;
++	size_t size;
++	struct kobject *dir;
++	struct meson_storage_key *keys;
++	unsigned int nkeys;
++};
++
++static unsigned long meson_storage_smc(u32 fid)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(fid, 0, 0, 0, 0, 0, 0, 0, &res);
++	return res.a0;
++}
++
++static ssize_t meson_storage_key_read(struct file *f, struct kobject *kobj,
++				      const struct bin_attribute *attr, char *buf,
++				      loff_t off, size_t count)
++{
++	const struct meson_storage_key *key = attr->private;
++
++	return memory_read_from_buffer(buf, count, &off, key->data, attr->size);
++}
++
++/* Fetch one key into key->data; returns -EPERM for secure keys. */
++static int meson_storage_fetch(struct device *dev, struct meson_storage *st,
++			       struct meson_storage_key *key)
++{
++	u32 namelen = strlen(key->name), len;
++
++	memset(st->in, 0, 8 + namelen);
++	put_unaligned_le32(namelen, st->in);
++	memcpy(st->in + 4, key->name, namelen);
++	if (meson_storage_smc(SM_STORAGE_STATUS))
++		return -EIO;
++	if (get_unaligned_le32(st->out) & KEY_ATTR_SECURE)
++		return -EPERM;
++
++	put_unaligned_le32(namelen, st->in);
++	put_unaligned_le32(st->size - 4, st->in + 4);
++	memcpy(st->in + 8, key->name, namelen);
++	if (meson_storage_smc(SM_STORAGE_READ))
++		return -EIO;
++	len = get_unaligned_le32(st->out);
++	if (len > st->size - 4)
++		return -EIO;
++
++	key->data = devm_kmemdup(dev, st->out + 4, len, GFP_KERNEL);
++	if (len && !key->data)
++		return -ENOMEM;
++	sysfs_bin_attr_init(&key->attr);
++	key->attr.attr.name = key->name;
++	key->attr.attr.mode = 0400;
++	key->attr.size = len;
++	key->attr.private = key;
++	key->attr.read = meson_storage_key_read;
++	return 0;
++}
++
++/* MAC-style key: "xx:xx:xx:xx:xx:xx" text (optionally followed by whitespace/NUL) or 6 raw bytes, MSB first */
++static int meson_storage_parse_mac(const struct meson_storage_key *key, u8 mac[6])
++{
++	const char *t = key->data;
++	size_t len = key->attr.size;
++
++	while (len && (t[len - 1] == '\n' || t[len - 1] == '\0' || t[len - 1] == ' '))
++		len--;
++	if (len == 17)
++		return mac_pton(t, mac) ? 0 : -EINVAL;
++	if (len == 6) {
++		memcpy(mac, t, 6);
++		return 0;
++	}
++	return -EINVAL;
++}
++
++/* Fill "local-bd-address" (little-endian, as in HCI) of the "bluetooth0" alias node from key "mac_bt". */
++static void meson_storage_set_bdaddr(struct device *dev, const struct meson_storage_key *key)
++{
++	struct device_node *np;
++	struct property *prop;
++	u8 mac[6], *val;
++	int i;
++
++	if (meson_storage_parse_mac(key, mac) || is_zero_ether_addr(mac))
++		return;
++	np = of_find_node_by_path("bluetooth0");
++	if (!np)
++		return;
++	/* stays attached to the live tree for good (also after unbind): not devm */
++	prop = kzalloc(sizeof(*prop) + sizeof(mac), GFP_KERNEL);
++	if (prop) {
++		val = (u8 *)(prop + 1);
++		for (i = 0; i < 6; i++)
++			val[i] = mac[5 - i];
++		prop->name = "local-bd-address";
++		prop->length = sizeof(mac);
++		prop->value = val;
++		if (of_update_property(np, prop))
++			dev_warn(dev, "cannot set local-bd-address of %pOF\n", np);
++	}
++	of_node_put(np);
++}
++
++static int meson_storage_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct meson_storage *st;
++	phys_addr_t in, out;
++	const char *names, *p;
++	u32 total;
++	int ret;
++
++	st = devm_kzalloc(dev, sizeof(*st), GFP_KERNEL);
++	if (!st)
++		return -ENOMEM;
++
++	in = meson_storage_smc(SM_STORAGE_IN_BASE);
++	out = meson_storage_smc(SM_STORAGE_OUT_BASE);
++	st->size = meson_storage_smc(SM_STORAGE_SIZE);
++	if (!in || !out || st->size < PAGE_SIZE || st->size > SZ_1M ||
++	    in == SMCCC_RET_NOT_SUPPORTED)
++		return dev_err_probe(dev, -ENODEV, "no secure storage service in firmware\n");
++
++	st->in = devm_memremap(dev, in, st->size, MEMREMAP_WB);
++	st->out = devm_memremap(dev, out, st->size, MEMREMAP_WB);
++	if (IS_ERR(st->in) || IS_ERR(st->out))
++		return -ENOMEM;
++
++	if (meson_storage_smc(SM_STORAGE_LIST))
++		return dev_err_probe(dev, -EIO, "key list failed\n");
++	total = get_unaligned_le32(st->out);
++	if (total > st->size - 4)
++		return -EIO;
++	/* copy the list out: the output buffer is reused for every key */
++	names = devm_kmemdup(dev, st->out + 4, total, GFP_KERNEL);
++	if (total && !names)
++		return -ENOMEM;
++
++	st->keys = devm_kcalloc(dev, MAX_KEYS, sizeof(*st->keys), GFP_KERNEL);
++	if (!st->keys)
++		return -ENOMEM;
++	st->dir = kobject_create_and_add("keys", &dev->kobj);
++	if (!st->dir)
++		return -ENOMEM;
++	platform_set_drvdata(pdev, st);
++
++	for (p = names; p < names + total && st->nkeys < MAX_KEYS; p += strnlen(p, names + total - p) + 1) {
++		struct meson_storage_key *key = &st->keys[st->nkeys];
++
++		if (!*p || strnlen(p, names + total - p) >= KEY_NAME_MAX)
++			continue;
++		strscpy(key->name, p);
++		ret = meson_storage_fetch(dev, st, key);
++		if (ret == -EPERM)
++			continue;	/* secure key: stays in BL31 */
++		if (ret) {
++			dev_warn(dev, "%s: read failed (%d)\n", key->name, ret);
++			continue;
++		}
++		ret = sysfs_create_bin_file(st->dir, &key->attr);
++		if (ret) {
++			dev_warn(dev, "%s: sysfs failed (%d)\n", key->name, ret);
++			continue;
++		}
++		if (!strcmp(key->name, "mac_bt"))
++			meson_storage_set_bdaddr(dev, key);
++		st->nkeys++;
++	}
++
++	dev_info(dev, "%u readable keys\n", st->nkeys);
++	return 0;
++}
++
++static void meson_storage_remove(struct platform_device *pdev)
++{
++	struct meson_storage *st = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	for (i = 0; i < st->nkeys; i++)
++		sysfs_remove_bin_file(st->dir, &st->keys[i].attr);
++	kobject_put(st->dir);
++}
++
++static const struct of_device_id meson_storage_of_match[] = {
++	{ .compatible = "amlogic,meson-axg-secure-storage" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, meson_storage_of_match);
++
++static struct platform_driver meson_storage_driver = {
++	.probe = meson_storage_probe,
++	.remove = meson_storage_remove,
++	.driver = {
++		.name = "meson-secure-storage",
++		.of_match_table = meson_storage_of_match,
++	},
++};
++
++/* before device_initcall consumers (Bluetooth setup reads local-bd-address); BL31 is up long before */
++static int __init meson_storage_init(void)
++{
++	return platform_driver_register(&meson_storage_driver);
++}
++subsys_initcall(meson_storage_init);
++
++static void __exit meson_storage_exit(void)
++{
++	platform_driver_unregister(&meson_storage_driver);
++}
++module_exit(meson_storage_exit);
++
++MODULE_DESCRIPTION("Amlogic BL31 secure storage (unifykey) reader");
++MODULE_LICENSE("GPL");

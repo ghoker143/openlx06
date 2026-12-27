@@ -1,0 +1,37 @@
+#!/bin/sh
+# Mount the data volume, shared by both slots, on /run/lx06-data and its lx06-a directory on /data.
+# The rest of the volume belongs to the factory system that created it.
+shared=/run/lx06-data
+state=$shared/lx06-a
+
+mount_data() {
+	mtd=$(sed -n 's/^mtd\([0-9]*\): .* "data"$/\1/p' /proc/mtd)
+	[ -n "$mtd" ] && [ "$(cat "/sys/class/mtd/mtd$mtd/offset")" = "$((0x6c40000))" ] || return 1
+	[ -d /sys/class/ubi/ubi1 ] || ubiattach -m "$mtd" -d 1 || return 1
+	[ "$(cat /sys/class/ubi/ubi1/mtd_num)" = "$mtd" ] &&
+		[ "$(cat /sys/class/ubi/ubi1_0/name)" = data ] || return 1
+	# UBIFS may format an empty volume on a writable mount. Require the existing superblock.
+	[ "$(head -c 4 /dev/ubi1_0 | hexdump -e '4/1 "%02x"')" = 31181006 ] || return 1
+	mkdir -p "$shared" && mount -t ubifs -o noatime,nodev,nosuid ubi1:data "$shared" || return 1
+	[ ! -L "$state" ] && mkdir -p "$state" && chmod 700 "$state" && mount -o bind "$state" /data
+}
+
+case "$1" in
+start)
+	mountpoint -q /data && exit 0
+	if mount_data; then
+		echo "data: shared ubi1:data/lx06-a mounted on /data"
+	else
+		umount "$shared" 2>/dev/null
+		echo "data: shared data unavailable, using temporary storage (slot will not be marked good)" >&2
+		mount -t tmpfs -o mode=0700,size=4m tmpfs /data || exit 1
+	fi
+	mkdir -p /data/dropbear
+	chmod 700 /data/dropbear
+	;;
+stop)
+	sync
+	umount /data 2>/dev/null
+	umount "$shared" 2>/dev/null || true
+	;;
+esac

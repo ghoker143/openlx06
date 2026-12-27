@@ -1,0 +1,745 @@
+From: lx06-os
+Subject: [PATCH] arm: meson: spl: axg: boot the Amlogic FIP from raw NAND
+ or DRAM
+
+Let the SPL take the place of the vendor BL2: find the vendor FIP in one
+of its copies in raw NAND (or in DRAM after a USB boot), check every image
+against its SHA-256, fall back to the next copy on an error, and enter BL31
+with the parameters it gets from the vendor BL2. The flash layout does not
+change, so either BL2 can be used.
+
+The secure DRAM range is set before BL31 is copied there: the DMC
+scrambles it with another key. A watchdog runs from the start until BL31
+is entered, so that a failed DRAM training ends in a reset.
+
+Upstream: not submitted
+---
+ arch/arm/include/asm/arch-meson/axg.h      |   5 +
+ arch/arm/include/asm/arch-meson/boot.h     |   2 +
+ arch/arm/include/asm/arch-meson/nand-spl.h |  22 ++
+ arch/arm/mach-meson/Kconfig                |  31 ++
+ arch/arm/mach-meson/Makefile               |   1 +
+ arch/arm/mach-meson/board-common.c         |   2 +
+ arch/arm/mach-meson/spl-axg.c              |  11 +
+ arch/arm/mach-meson/spl-fip.c              | 315 +++++++++++++++++++++
+ arch/arm/mach-meson/spl-nand.c             | 139 +++++++++
+ arch/arm/mach-meson/spl.c                  |  21 +-
+ board/amlogic/s400/spl-lx06.config         |  10 +-
+ 11 files changed, 550 insertions(+), 9 deletions(-)
+ create mode 100644 arch/arm/include/asm/arch-meson/nand-spl.h
+ create mode 100644 arch/arm/mach-meson/spl-fip.c
+ create mode 100644 arch/arm/mach-meson/spl-nand.c
+
+diff --git a/arch/arm/include/asm/arch-meson/axg.h b/arch/arm/include/asm/arch-meson/axg.h
+index 3016831d8..edeee02e1 100644
+--- a/arch/arm/include/asm/arch-meson/axg.h
++++ b/arch/arm/include/asm/arch-meson/axg.h
+@@ -37,7 +37,12 @@
+ 
+ #define AXG_WDT_CTRL_REG	0xffd0f0d0
+ #define AXG_WDT_CTRL_CLKDIV_EN	BIT(25)
++#define AXG_WDT_CTRL_CLK_EN	BIT(24)
++#define AXG_WDT_CTRL_EE_RESET	BIT(21)
+ #define AXG_WDT_CTRL_EN		BIT(18)
++#define AXG_WDT_CTRL_DIV	GENMASK(17, 0)
++#define AXG_WDT_TCNT_REG	0xffd0f0d8
++#define AXG_WDT_RESET_REG	0xffd0f0dc
+ 
+ /* AO UART A (the console) status: its transmitter is idle when EMPTY and not BUSY */
+ #define AXG_AO_UART_STATUS	(AXG_AOBUS_BASE + 0x300c)
+diff --git a/arch/arm/include/asm/arch-meson/boot.h b/arch/arm/include/asm/arch-meson/boot.h
+index 2d61b3a5b..90b0c835d 100644
+--- a/arch/arm/include/asm/arch-meson/boot.h
++++ b/arch/arm/include/asm/arch-meson/boot.h
+@@ -45,6 +45,8 @@ int meson_pll_init(void);
+  */
+ void meson_spl_family_pre_init(void);
+ void meson_watchdog_disable(void);
++/* AXG only: reset the SoC after this many milliseconds */
++void meson_watchdog_start(uint ms);
+ /* ISA timer E, the SPL time base: address of its low word, the high word follows */
+ ulong meson_isa_timere(void);
+ 
+diff --git a/arch/arm/include/asm/arch-meson/nand-spl.h b/arch/arm/include/asm/arch-meson/nand-spl.h
+new file mode 100644
+index 000000000..7b5fdaa14
+--- /dev/null
++++ b/arch/arm/include/asm/arch-meson/nand-spl.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/* NAND page reads for the Meson SPL, see arch/arm/mach-meson/spl-nand.c */
++#ifndef __MESON_NAND_SPL_H__
++#define __MESON_NAND_SPL_H__
++
++#include <linux/types.h>
++
++#define MESON_NAND_PAGE_SIZE	2048
++#define MESON_NAND_BLOCK_SIZE	(64 * MESON_NAND_PAGE_SIZE)
++#define MESON_NAND_INFO_WORDS	8
++
++int meson_nand_spl_init(void);
++
++/*
++ * Read a page into DRAM at @dst. @info, MESON_NAND_INFO_WORDS words in DRAM,
++ * takes the controller's report: the low byte of the first word is the first
++ * OOB byte, on the first page of a block its bad block marker. Both addresses
++ * are 8-byte aligned.
++ */
++int meson_nand_spl_read_page(u32 page, ulong dst, u32 *info);
++
++#endif
+diff --git a/arch/arm/mach-meson/Kconfig b/arch/arm/mach-meson/Kconfig
+index f6b180319..48998d7c6 100644
+--- a/arch/arm/mach-meson/Kconfig
++++ b/arch/arm/mach-meson/Kconfig
+@@ -176,6 +176,37 @@ config MESON_BOOT_IMAGE_FIT
+ 	  other means and append it to u-boot-meson-spl.bin: binman then needs
+ 	  neither BL31 nor the SCP firmware.
+ 
++config MESON_SPL_FIP
++	bool "Boot Amlogic's firmware package from NAND"
++	depends on SPL_ATF && MESON_AXG
++	select SPL_SHA256
++	help
++	  The SPL loads the firmware package (FIP) Amlogic's BL2 loads, from its
++	  copies in NAND, and hands over to BL31 as Amlogic's BL2 does. It takes
++	  the place of that BL2 with everything after it unchanged. BL31 is
++	  built without AML_STDPARAMS. Compressed images are not supported.
++
++	  On USB boot, the host loads the package into DRAM. Without one there,
++	  the SPL boots the package in NAND.
++
++if MESON_SPL_FIP
++config MESON_SPL_FIP_NAND_OFFSET
++	hex "Offset of the first package copy in NAND"
++	default 0x800000
++
++config MESON_SPL_FIP_NAND_STEP
++	hex "Distance between package copies in NAND"
++	default 0x200000
++
++config MESON_SPL_FIP_NAND_COPIES
++	int "Number of package copies in NAND"
++	default 4
++
++config MESON_SPL_FIP_RAM_ADDR
++	hex "Address of the package in DRAM on USB boot"
++	default 0x0200c000
++endif
++
+ config MESON_SPL_OS_OFFSET
+ 	hex "Offset of the OS FIT booted by the SPL"
+ 	depends on SPL_OS_BOOT
+diff --git a/arch/arm/mach-meson/Makefile b/arch/arm/mach-meson/Makefile
+index 2bbb4bd58..fc01068f6 100644
+--- a/arch/arm/mach-meson/Makefile
++++ b/arch/arm/mach-meson/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_MESON_G12_G12B) += spl-g12b.o
+ obj-$(CONFIG_MESON_G12_SM1) += spl-sm1.o
+ obj-y += bootrom-return.o spl-board.o spl-timer.o spl.o
+ obj-$(CONFIG_SPL_OS_BOOT) += spl-falcon.o
++obj-$(CONFIG_MESON_SPL_FIP) += spl-fip.o spl-nand.o
+ endif
+ 
+ obj-$(CONFIG_MESON_AXG) += board-axg.o
+diff --git a/arch/arm/mach-meson/board-common.c b/arch/arm/mach-meson/board-common.c
+index 195083319..312d2fa12 100644
+--- a/arch/arm/mach-meson/board-common.c
++++ b/arch/arm/mach-meson/board-common.c
+@@ -181,6 +181,8 @@ void reset_cpu(void)
+ 	 * We do not have BL31 running yet, so no PSCI.
+ 	 * Instead, let the watchdog reset the board.
+ 	 */
++	if (IS_ENABLED(CONFIG_MESON_SPL_FIP))
++		meson_watchdog_start(100);
+ 	for (;;)
+ 		;
+ }
+diff --git a/arch/arm/mach-meson/spl-axg.c b/arch/arm/mach-meson/spl-axg.c
+index 87fe32f5a..449515948 100644
+--- a/arch/arm/mach-meson/spl-axg.c
++++ b/arch/arm/mach-meson/spl-axg.c
+@@ -179,6 +179,17 @@ void meson_watchdog_disable(void)
+ 	clrbits_32(AXG_WDT_CTRL_REG, AXG_WDT_CTRL_EN | AXG_WDT_CTRL_CLKDIV_EN);
+ }
+ 
++void meson_watchdog_start(uint ms)
++{
++	meson_watchdog_disable();
++	writel(0, AXG_WDT_RESET_REG);
++	/* the crystal divided down to 1 kHz */
++	writel(AXG_WDT_CTRL_EE_RESET | AXG_WDT_CTRL_CLK_EN | AXG_WDT_CTRL_CLKDIV_EN |
++	       FIELD_PREP(AXG_WDT_CTRL_DIV, 24000 - 1), AXG_WDT_CTRL_REG);
++	writel(ms, AXG_WDT_TCNT_REG);
++	setbits_32(AXG_WDT_CTRL_REG, AXG_WDT_CTRL_EN);
++}
++
+ ulong meson_isa_timere(void)
+ {
+ 	return AXG_ISA_TIMERE;
+diff --git a/arch/arm/mach-meson/spl-fip.c b/arch/arm/mach-meson/spl-fip.c
+new file mode 100644
+index 000000000..f2bdfbb25
+--- /dev/null
++++ b/arch/arm/mach-meson/spl-fip.c
+@@ -0,0 +1,315 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Meson SPL: boot Amlogic's firmware package (FIP) as Amlogic's AXG BL2 does,
++ * from the "tpl" copies in NAND, or from DRAM on USB boot.
++ *
++ * The package is a TF-A table of contents, with a checksum in the last 32
++ * bytes of its 16 KiB, then the images. Each has a header with checksums of
++ * itself and of the payload that follows it.
++ */
++#include <atf_common.h>
++#include <cpu_func.h>
++#include <errno.h>
++#include <image.h>
++#include <spl.h>
++#include <time.h>
++#include <asm/io.h>
++#include <asm/arch/axg.h>
++#include <asm/arch/boot.h>
++#include <asm/arch/nand-spl.h>
++#include <linux/iopoll.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <u-boot/sha256.h>
++
++#define FIP_TOC_NAME		0xaa640001
++#define FIP_TOC_SERIAL		0x12345678
++#define FIP_HDR_SIZE		SZ_16K
++
++/* First word of the image UUIDs, as stored */
++#define UUID_SCP_BL2		0x3dfd6697
++#define UUID_BL31		0x6d08d447
++#define UUID_BL33		0xa7eed0d6
++
++struct fip_entry {
++	u32 uuid[4];
++	u64 offset;
++	u64 size;
++	u64 flags;
++};
++
++struct aml_header {
++	u8 reserved0[16];
++	u32 magic;		/* "@AML" */
++	u32 version;
++	u8 reserved1[8];
++	u64 payload_size;
++	u64 header_size;
++	u8 payload_sha256[32];
++	u8 reserved2[0x220];
++	u8 header_sha256[32];	/* from the magic on */
++};
++
++#define AML_MAGIC		0x4c4d4140
++
++/* Amlogic's BL2 loads the images here. BL30 and BL301 are one image in the package. */
++#define SCP_ADDR		0x01100000UL
++#define SCP_BL30_SIZE		0xa000
++#define SCP_BL301_SIZE		0x3400
++#define BL33_ADDR		0x01000000UL
++#define BL31_ADDR		((ulong)CONFIG_MESON_BL31_ADDR)
++
++/* DRAM the loader works in, free of the images */
++#define FIP_HDR_BUF		0x01700000UL
++#define NAND_INFO_BUF		0x01708000UL
++#define BL31_LOAD_BUF		0x01710000UL
++
++/* BL31 and the memory it uses. The DMC keeps non-secure masters out of the secure part. */
++#define BL31_RSV_START		0x05000000UL
++#define BL31_RSV_SIZE		SZ_3M
++#define BL31_SEC_START		0x05100000UL
++#define BL31_SEC_END		0x05300000UL
++
++#define DMC_SEC(n)		(0xff638800UL + 4 * (n))
++#define DMC_SEC_CTRL		DMC_SEC(0)
++#define DMC_SEC_CTRL_UPDATE	BIT(31)
++#define DMC_SEC_RANGE0		DMC_SEC(1)
++#define DMC_SEC_RANGE_CTRL	DMC_SEC(7)
++#define DMC_SEC_AXI_READ_CTRL	DMC_SEC(0x0e)
++#define DMC_SEC_AXI_WRITE_CTRL	DMC_SEC(0x0f)
++#define DMC_SEC_DEV_READ_CTRL	DMC_SEC(0x36)
++#define DMC_SEC_DEV_WRITE_CTRL	DMC_SEC(0x37)
++/* Vendor values: the masters allowed into the secure range */
++#define DMC_SEC_AXI_CTRL_BOOT	0x10d510d5
++#define DMC_SEC_DEV_CTRL_BOOT	0x5ff55fff
++
++/* Reads offset to offset + size of the package. Up to a page is written on either side of dst. */
++typedef int (*fip_read_t)(ulong base, u32 offset, u32 size, ulong dst);
++
++static int fip_read_ram(ulong base, u32 offset, u32 size, ulong dst)
++{
++	memcpy((void *)dst, (void *)base + offset, size);
++
++	return 0;
++}
++
++/*
++ * Bad blocks of a copy are skipped, as "nand write" does. Whether a block is
++ * bad is known once its first page is read, so the walk starts at the copy.
++ */
++static int fip_read_nand(ulong base, u32 offset, u32 size, ulong dst)
++{
++	u32 *info = (u32 *)NAND_INFO_BUF;
++	u32 block = base / MESON_NAND_BLOCK_SIZE;
++	u32 end = (base + CONFIG_MESON_SPL_FIP_NAND_STEP) / MESON_NAND_BLOCK_SIZE;
++	u32 skip = offset / MESON_NAND_BLOCK_SIZE;
++	u32 page = offset % MESON_NAND_BLOCK_SIZE / MESON_NAND_PAGE_SIZE;
++	u32 head = offset % MESON_NAND_PAGE_SIZE;
++	int pages = DIV_ROUND_UP(head + size, MESON_NAND_PAGE_SIZE);
++	const u32 per_block = MESON_NAND_BLOCK_SIZE / MESON_NAND_PAGE_SIZE;
++	int ret;
++
++	dst -= head;
++	for (; block < end; block++) {
++		ret = meson_nand_spl_read_page(block * per_block, dst, info);
++		if (ret && ret != -EBADMSG)
++			return ret;
++		if ((readl(info) & 0xff) != 0xff) {
++			printf("Bad block 0x%x\n", block);
++			continue;
++		}
++		if (skip) {
++			skip--;
++			continue;
++		}
++		for (; page < per_block; page++) {
++			ret = meson_nand_spl_read_page(block * per_block + page, dst, info);
++			if (ret) {
++				printf("NAND page 0x%x: %d\n", block * per_block + page, ret);
++				return ret;
++			}
++			dst += MESON_NAND_PAGE_SIZE;
++			if (!--pages)
++				return 0;
++		}
++		page = 0;
++	}
++
++	return -EIO;
++}
++
++static bool sha256_match(ulong data, u32 size, const u8 *expect)
++{
++	sha256_context ctx;
++	u8 sum[SHA256_SUM_LEN];
++
++	sha256_starts(&ctx);
++	sha256_update(&ctx, (void *)data, size);
++	sha256_finish(&ctx, sum);
++
++	return !memcmp(sum, expect, sizeof(sum));
++}
++
++/* Load an image with its payload at addr, its header below */
++static int fip_load_image(fip_read_t read, ulong base, u32 uuid, ulong addr, u32 max)
++{
++	const struct fip_entry *e = (void *)FIP_HDR_BUF + 0x20;
++	const struct aml_header *h = (void *)(addr - sizeof(*h));
++	int ret;
++
++	while (e->uuid[0] != uuid) {
++		if (!e->uuid[0] || (ulong)++e >= FIP_HDR_BUF + FIP_HDR_SIZE - 0x40)
++			return -ENOENT;
++	}
++	if (e->offset > CONFIG_MESON_SPL_FIP_NAND_STEP || e->offset % 512 ||
++	    e->size <= sizeof(*h) || e->size > max)
++		return -EFBIG;
++
++	ret = read(base, e->offset, e->size, (ulong)h);
++	if (ret)
++		return ret;
++
++	if (h->magic != AML_MAGIC || h->header_size != sizeof(*h) ||
++	    h->payload_size > e->size - sizeof(*h) ||
++	    !sha256_match((ulong)&h->magic, offsetof(struct aml_header, header_sha256) -
++			  offsetof(struct aml_header, magic), h->header_sha256) ||
++	    !sha256_match(addr, h->payload_size, h->payload_sha256))
++		return -EBADMSG;
++
++	return 0;
++}
++
++/* Tell the next stages where BL31 is, and close its memory to non-secure masters */
++static void bl31_protect(void)
++{
++	writel(BL31_RSV_START, AXG_AO_SEC_GP_CFG5);
++	writel(BL31_RSV_SIZE / SZ_1K << AXG_AO_BL31_RSVMEM_SIZE_SHIFT, AXG_AO_SEC_GP_CFG3);
++
++	writel(DMC_SEC_AXI_CTRL_BOOT, DMC_SEC_AXI_READ_CTRL);
++	writel(DMC_SEC_AXI_CTRL_BOOT, DMC_SEC_AXI_WRITE_CTRL);
++	writel(DMC_SEC_DEV_CTRL_BOOT, DMC_SEC_DEV_READ_CTRL);
++	writel(DMC_SEC_DEV_CTRL_BOOT, DMC_SEC_DEV_WRITE_CTRL);
++
++	/* in units of 64 KiB, the last one included */
++	writel((BL31_SEC_END - 1) >> 16 << 16 | BL31_SEC_START >> 16, DMC_SEC_RANGE0);
++	setbits_32(DMC_SEC_RANGE_CTRL, BIT(0));
++	writel(DMC_SEC_CTRL_UPDATE, DMC_SEC_CTRL);
++	while (readl(DMC_SEC_CTRL) & DMC_SEC_CTRL_UPDATE)
++		;
++}
++
++static int fip_load(fip_read_t read, ulong base)
++{
++	const u32 *toc = (u32 *)(FIP_HDR_BUF + 0x10);
++	const struct aml_header *h;
++	int ret;
++
++	ret = read(base, 0, FIP_HDR_SIZE, FIP_HDR_BUF);
++	if (ret)
++		return ret;
++	if (toc[0] != FIP_TOC_NAME || toc[1] != FIP_TOC_SERIAL ||
++	    !sha256_match((ulong)toc, FIP_HDR_SIZE - 0x10 - SHA256_SUM_LEN,
++			  (void *)(FIP_HDR_BUF + FIP_HDR_SIZE - SHA256_SUM_LEN)))
++		return -EINVAL;
++
++	/* the limits keep what is read around an image off the next one */
++	ret = fip_load_image(read, base, UUID_SCP_BL2, SCP_ADDR, SZ_64K);
++	if (!ret)
++		ret = fip_load_image(read, base, UUID_BL33, BL33_ADDR, SZ_1M - SZ_4K);
++	if (!ret)
++		ret = fip_load_image(read, base, UUID_BL31, BL31_LOAD_BUF, SZ_1M);
++	if (ret)
++		return ret;
++
++	/*
++	 * The DMC scrambles the secure range with a key of its own: what was
++	 * written there before turns to noise. Only the CPU may write to it.
++	 */
++	bl31_protect();
++	h = (void *)(BL31_LOAD_BUF - sizeof(*h));
++	memcpy((void *)BL31_ADDR, (void *)BL31_LOAD_BUF, h->payload_size);
++
++	return sha256_match(BL31_ADDR, h->payload_size, h->payload_sha256) ? 0 : -EIO;
++}
++
++static int fip_load_nand(void)
++{
++	ulong start = timer_get_us();
++	ulong copy = CONFIG_MESON_SPL_FIP_NAND_OFFSET;
++	int i, ret;
++
++	ret = meson_nand_spl_init();
++	if (ret) {
++		printf("NAND init: %d\n", ret);
++		return ret;
++	}
++
++	for (i = 0; i < CONFIG_MESON_SPL_FIP_NAND_COPIES; i++) {
++		ret = fip_load(fip_read_nand, copy);
++		printf("FIP in NAND at 0x%lx: %d, %lu us\n", copy, ret, timer_get_us() - start);
++		if (!ret)
++			break;
++		copy += CONFIG_MESON_SPL_FIP_NAND_STEP;
++	}
++
++	return ret;
++}
++
++static int meson_fip_load_image(struct spl_image_info *spl_image, struct spl_boot_device *bootdev)
++{
++	ulong ram = CONFIG_MESON_SPL_FIP_RAM_ADDR;
++	int ret;
++
++	if (meson_get_boot_device() == BOOT_DEVICE_USB && readl(ram + 0x10) == FIP_TOC_NAME) {
++		ret = fip_load(fip_read_ram, ram);
++		/* once only: without a package from the host, a USB boot reads the NAND */
++		writel(0, ram + 0x10);
++		printf("FIP in DRAM: %d\n", ret);
++	} else {
++		ret = fip_load_nand();
++	}
++	/* a watchdog runs: nothing to boot means a reset */
++	if (ret)
++		return ret;
++
++	spl_image->os = IH_OS_ARM_TRUSTED_FIRMWARE;
++	spl_image->name = "FIP";
++	spl_image->load_addr = BL31_ADDR;
++	spl_image->entry_point = BL31_ADDR;
++
++	return 0;
++}
++SPL_LOAD_IMAGE_METHOD("FIP", 0, BOOT_DEVICE_BOARD, meson_fip_load_image);
++
++/* BL31 takes the parameters of Amlogic's BL2: TF-A's, with the two SCP images appended */
++struct bl31_params *bl2_plat_get_bl31_params(ulong bl32_entry, ulong bl33_entry, ulong bl33_arg0,
++					     ulong fdt_addr)
++{
++	static struct atf_image_info scp[2];
++	static struct {
++		struct bl31_params std;
++		struct atf_image_info *scp[2];
++	} params;
++	u32 val;
++
++	params.std = *bl2_plat_get_bl31_params_default(0, BL33_ADDR, 0, 0);
++
++	SET_PARAM_HEAD(&scp[0], ATF_PARAM_IMAGE_BINARY, ATF_VERSION_1, 0);
++	scp[0].image_base = SCP_ADDR;
++	scp[0].image_size = SCP_BL30_SIZE;
++	SET_PARAM_HEAD(&scp[1], ATF_PARAM_IMAGE_BINARY, ATF_VERSION_1, 0);
++	scp[1].image_base = SCP_ADDR + SCP_BL30_SIZE;
++	scp[1].image_size = SCP_BL301_SIZE;
++	params.scp[0] = &scp[0];
++	params.scp[1] = &scp[1];
++
++	/* BL31 resets the console: let it finish */
++	readl_poll_timeout(AXG_AO_UART_STATUS, val,
++			   (val & (AXG_AO_UART_TX_EMPTY | AXG_AO_UART_XMIT_BUSY)) ==
++			   AXG_AO_UART_TX_EMPTY, 100000);
++
++	invalidate_icache_all();
++	meson_watchdog_disable();
++
++	return &params.std;
++}
+diff --git a/arch/arm/mach-meson/spl-nand.c b/arch/arm/mach-meson/spl-nand.c
+new file mode 100644
+index 000000000..f99b1223c
+--- /dev/null
++++ b/arch/arm/mach-meson/spl-nand.c
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Amlogic Meson NAND flash controller: page reads for the SPL
++ *
++ * One SLC chip with 2 KiB pages on chip select 0, BCH8 over 512-byte steps.
++ * The controller writes the corrected data straight to its destination in
++ * DRAM. The SPL runs with the data cache off, so nothing needs maintenance.
++ */
++#include <errno.h>
++#include <asm/io.h>
++#include <asm/arch/nand-spl.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++
++#define NFC_BASE		0xffe07800UL
++#define NFC_CMD			(NFC_BASE + 0x00)
++#define NFC_CFG			(NFC_BASE + 0x04)
++#define SD_EMMC_C_CLOCK		0xffe07000UL
++
++/* NAND pins: pull-up enable and direction, and the BOOT bank's two mux registers */
++#define PAD_PULL_UP_EN_REG4	0xff634530UL
++#define PAD_PULL_UP_REG4	0xff6344f8UL
++#define PERIPHS_PIN_MUX_0	0xff634480UL
++#define PERIPHS_PIN_MUX_1	0xff634484UL
++
++/* Controller clock and bus timing as in the full driver, meson_nand.c */
++#define CLK_NAND		(BIT(31) | BIT(24) | 0x245)
++#define CFG_BUS			((6 - 1) | 7 << 5)
++
++#define CMD_RESET		BIT(31)
++#define CMD_CE0			(0xe << 10)
++#define CMD_IDLE		(CMD_CE0 | 0xc << 14)
++#define CMD_CLE			(CMD_CE0 | 0x5 << 14)
++#define CMD_ALE			(CMD_CE0 | 0x6 << 14)
++/* wait until the status the chip outputs has the ready bit set, for 2^13 cycles at least */
++#define CMD_WAIT_STATUS		(BIT(20) | BIT(18) | 0xb << 10 | 13)
++#define CMD_DATA_LO		(0 << 16 | 3 << 20)
++#define CMD_DATA_HI		(1 << 16 | 3 << 20)
++#define CMD_INFO_LO		(2 << 16 | 3 << 20)
++#define CMD_INFO_HI		(3 << 16 | 3 << 20)
++/* flash to memory: BCH8 over 512 bytes, 4 steps */
++#define CMD_READ_PAGE		(1 << 17 | 2 << 20 | 1 << 14 | (512 >> 3) << 6 | STEPS)
++
++#define CMD_FIFO_SIZE(x)	((x) >> 22 & 0x1f)
++
++#define STEPS			4
++
++/* One 8-byte word per step: two OOB bytes, zero and error counts, done */
++#define INFO_DONE		BIT(31)
++#define INFO_ERRORS(x)		((x) >> 24 & 0x3f)
++#define INFO_UNCORRECTABLE	0x3f
++
++#define NFC_TIMEOUT_US		10000
++
++static void nfc_cmd(u32 cmd)
++{
++	writel(cmd, NFC_CMD);
++}
++
++static int nfc_wait_fifo(void)
++{
++	u32 val;
++
++	/* two more commands: the controller has fetched those before them */
++	nfc_cmd(CMD_IDLE);
++	nfc_cmd(CMD_IDLE);
++
++	return readl_poll_timeout(NFC_CMD, val, !CMD_FIFO_SIZE(val), NFC_TIMEOUT_US);
++}
++
++/* Read the status until the chip is ready, then leave the status mode */
++static void nfc_wait_ready(void)
++{
++	nfc_cmd(CMD_IDLE | 10);
++	nfc_cmd(CMD_CLE | 0x70);
++	nfc_cmd(CMD_IDLE | 2);
++	nfc_cmd(CMD_WAIT_STATUS);
++	nfc_cmd(CMD_IDLE | 2);
++	nfc_cmd(CMD_CLE | 0x00);
++	nfc_cmd(CMD_IDLE | 2);
++}
++
++int meson_nand_spl_init(void)
++{
++	writel(0x61ff, PAD_PULL_UP_EN_REG4);
++	writel(0x6100, PAD_PULL_UP_REG4);
++	writel(0x11111111, PERIPHS_PIN_MUX_0);
++	writel(0x00022222, PERIPHS_PIN_MUX_1);
++
++	writel(CLK_NAND, SD_EMMC_C_CLOCK);
++	writel(0, NFC_CFG);
++	writel(CFG_BUS, NFC_CFG);
++	writel(CMD_RESET, NFC_CMD);
++
++	nfc_cmd(CMD_CLE | 0xff);
++	nfc_wait_ready();
++
++	return nfc_wait_fifo();
++}
++
++int meson_nand_spl_read_page(u32 page, ulong dst, u32 *info)
++{
++	ulong pinfo = (ulong)info;
++	u32 val;
++	int i, ret;
++
++	for (i = 0; i < STEPS; i++)
++		writel(0, &info[2 * i]);
++
++	nfc_cmd(CMD_CLE | 0x00);
++	nfc_cmd(CMD_ALE | 0);
++	nfc_cmd(CMD_ALE | 0);
++	nfc_cmd(CMD_ALE | (page & 0xff));
++	nfc_cmd(CMD_ALE | (page >> 8 & 0xff));
++	nfc_cmd(CMD_CLE | 0x30);
++	nfc_wait_ready();
++
++	nfc_cmd(CMD_DATA_LO | (dst & 0xffff));
++	nfc_cmd(CMD_DATA_HI | dst >> 16);
++	nfc_cmd(CMD_INFO_LO | (pinfo & 0xffff));
++	nfc_cmd(CMD_INFO_HI | pinfo >> 16);
++	nfc_cmd(CMD_READ_PAGE);
++
++	ret = nfc_wait_fifo();
++	if (ret)
++		return ret;
++
++	/* the information of the last step is the last thing written */
++	ret = readl_poll_timeout(&info[2 * (STEPS - 1)], val, val & INFO_DONE, NFC_TIMEOUT_US);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < STEPS; i++)
++		if (INFO_ERRORS(readl(&info[2 * i])) == INFO_UNCORRECTABLE)
++			return -EBADMSG;
++
++	return 0;
++}
+diff --git a/arch/arm/mach-meson/spl.c b/arch/arm/mach-meson/spl.c
+index 3af8730f0..af4ff8025 100644
+--- a/arch/arm/mach-meson/spl.c
++++ b/arch/arm/mach-meson/spl.c
+@@ -37,6 +37,11 @@ u32 spl_boot_device(void)
+ {
+ 	int boot_device = meson_get_boot_device();
+ 
++	/* spl-fip.c serves NAND and USB */
++	if (IS_ENABLED(CONFIG_MESON_SPL_FIP) &&
++	    (boot_device == BOOT_DEVICE_NAND || boot_device == BOOT_DEVICE_USB))
++		return BOOT_DEVICE_BOARD;
++
+ 	switch (boot_device) {
+ 	case BOOT_DEVICE_EMMC:
+ 	case BOOT_DEVICE_SD:
+@@ -90,6 +95,7 @@ int meson_bl2_read(ulong offset, ulong size, void *buf)
+ 	return 0;
+ }
+ 
++#if !IS_ENABLED(CONFIG_MESON_SPL_FIP)
+ /* Size of the BL2, a whole number of sectors: the FIT follows it */
+ binman_sym_declare(ulong, bl2, size);
+ 
+@@ -108,6 +114,7 @@ static int meson_spl_load_image(struct spl_image_info *spl_image,
+ 	return spl_load(spl_image, bootdev, &load, 0, binman_sym(ulong, bl2, size));
+ }
+ SPL_LOAD_IMAGE_METHOD("BL2 device", 0, BOOT_DEVICE_BOARD, meson_spl_load_image);
++#endif
+ 
+ /* Name the device the BootROM booted from, whatever load method serves it */
+ const char *spl_board_loader_name(u32 boot_device)
+@@ -200,6 +207,10 @@ void board_init_f(ulong dummy)
+ 
+ 	meson_spl_family_pre_init();
+ 
++	/* a hang() below must end in a reset: nobody is there to press a button */
++	if (IS_ENABLED(CONFIG_MESON_SPL_FIP))
++		meson_watchdog_start(5000);
++
+ 	/* the board data, rails included, is in the devicetree */
+ 	meson_spl_init();
+ 
+@@ -214,9 +225,10 @@ void board_init_f(ulong dummy)
+ 	 * USB boot runs the SPL twice. The first run sets the DRAM up and
+ 	 * returns to the BootROM, through which the host loads the next stage
+ 	 * into DRAM and runs the SPL again. The second run finds the DRAM
+-	 * controller ready and boots that stage from RAM.
++	 * controller ready and boots that stage from RAM. On any other boot
++	 * device the SPL runs once, whatever state a reset left the DRAM in.
+ 	 */
+-	if (meson_dram_ready()) {
++	if (meson_get_boot_device() == BOOT_DEVICE_USB && meson_dram_ready()) {
+ 		printf("DRAM already initialised\n");
+ 	} else {
+ 		ret = dram_init();
+@@ -236,6 +248,9 @@ void board_init_f(ulong dummy)
+ 	icache_enable();
+ 	preloader_console_init();
+ 
+-	if (!CONFIG_IS_ENABLED(WDT_MESON_GXBB))
++	/* spl-fip.c keeps the watchdog over the loading of the next stage */
++	if (IS_ENABLED(CONFIG_MESON_SPL_FIP))
++		meson_watchdog_start(5000);
++	else if (!CONFIG_IS_ENABLED(WDT_MESON_GXBB))
+ 		meson_watchdog_disable();
+ }
+diff --git a/board/amlogic/s400/spl-lx06.config b/board/amlogic/s400/spl-lx06.config
+index f879cc289..b0271d281 100644
+--- a/board/amlogic/s400/spl-lx06.config
++++ b/board/amlogic/s400/spl-lx06.config
+@@ -15,6 +15,7 @@ CONFIG_SPL_SYS_MALLOC_SIMPLE=y
+ # CONFIG_SPL_SHARES_INIT_SP_ADDR is not set
+ # CONFIG_SPL_SERIAL_PRESENT is not set
+ CONFIG_SPL_SHA256=y
++CONFIG_ARMV8_CE_SHA256=y
+ # CONFIG_SPL_SHA1 is not set
+ 
+ # Enable MMC and serial drivers
+@@ -23,17 +24,14 @@ CONFIG_SPL_SERIAL=y
+ # Link-time optimisation: the SPL must fit in the 44 KiB the BootROM loads
+ CONFIG_LTO=y
+ 
+-# Image things
++# The next stage: Amlogic's firmware package, in the tpl partition or loaded over USB
++CONFIG_MESON_SPL_FIP=y
++# SPL_ATF depends on it
+ CONFIG_SPL_LOAD_FIT=y
+ CONFIG_SPL_MAX_SIZE=0xb000
+ CONFIG_SPL_ATF=y
+ CONFIG_SPL_OF_CONTROL=y
+ 
+-# USB boot: the next stage is loaded into DRAM through the BootROM
+-CONFIG_SPL_RAM_DEVICE=y
+-CONFIG_SPL_HAS_LOAD_FIT_ADDRESS=y
+-CONFIG_SPL_LOAD_FIT_ADDRESS=0x04000000
+-
+ # The MMU is off in the SPL: the assembly versions fault on their unaligned accesses and dc zva
+ # CONFIG_SPL_USE_ARCH_MEMCPY is not set
+ # CONFIG_SPL_USE_ARCH_MEMMOVE is not set

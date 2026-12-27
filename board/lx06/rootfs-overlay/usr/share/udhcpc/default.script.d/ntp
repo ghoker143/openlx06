@@ -1,0 +1,3 @@
+#!/bin/sh
+# A new address: look the time servers up again (and, at boot, for the first time)
+[ "$1" != bound ] || /etc/init.d/S46ntp restart

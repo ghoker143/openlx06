@@ -1,0 +1,58 @@
+version = 1
+
+# Project-original files. More specific paths below take precedence for
+# upstream and upstream-derived content. "override" preserves the original
+# in-file license notices while mapping deprecated SPDX identifiers to their
+# modern equivalents for machine-readable validation.
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "2026 OpenLX06 contributors"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+path = "package/lx06-audiod/src/aec.c"
+precedence = "override"
+SPDX-FileCopyrightText = "2003-2008 Jean-Marc Valin"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = ["package/lx06-dlna/src/ssdp.rs", "package/lx06-dlna/xml/**"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2017 Hugo Wang", "2026 OpenLX06 contributors"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["board/lx06/dts/amlogic/meson-axg-xiaomi-lx06.dts", "board/lx06/uboot/meson-axg-xiaomi-lx06-u-boot.dtsi"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 OpenLX06 contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later OR MIT"
+
+[[annotations]]
+path = "board/lx06/patches/linux/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["Linux contributors", "2026 OpenLX06 contributors"]
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = ["board/lx06/patches/uboot/**", "package/lx06-spl/*.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["U-Boot contributors", "2026 OpenLX06 contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "board/lx06/patches/arm-trusted-firmware/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["Arm Trusted Firmware contributors", "2026 OpenLX06 contributors"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "board/lx06/patches/speexdsp/**"
+precedence = "override"
+SPDX-FileCopyrightText = "SpeexDSP contributors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "package/lx06-scp/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 BayLibre SAS", "2026 OpenLX06 contributors"]
+SPDX-License-Identifier = "Apache-2.0"

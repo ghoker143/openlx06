@@ -1,0 +1,27 @@
+From 22b4c6a86960684bb7de95e02ee5ab2559b6a655 Mon Sep 17 00:00:00 2001
+From: ghoker143 <ghoker51@protonmail.com>
+Date: Thu, 17 Dec 2026 11:55:05 +0000
+Subject: [PATCH] fix(amlogic): axg: enable Cortex-A53 erratum 1530924
+ workaround
+
+Debug builds warn at boot that the workaround for erratum 1530924
+(speculative AT instructions) is missing. Enable it like the other
+A53 errata already listed for this platform.
+
+Upstream: not submitted
+---
+ plat/amlogic/axg/platform.mk | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/plat/amlogic/axg/platform.mk b/plat/amlogic/axg/platform.mk
+index d327d65..830138d 100644
+--- a/plat/amlogic/axg/platform.mk
++++ b/plat/amlogic/axg/platform.mk
+@@ -57,6 +57,7 @@ ERRATA_A53_855873		:= 1
+ ERRATA_A53_819472		:= 1
+ ERRATA_A53_824069		:= 1
+ ERRATA_A53_827319		:= 1
++ERRATA_A53_1530924		:= 1
+ 
+ WORKAROUND_CVE_2017_5715	:= 0
+ 

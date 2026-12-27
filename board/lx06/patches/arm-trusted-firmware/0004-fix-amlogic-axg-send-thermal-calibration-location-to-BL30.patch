@@ -1,0 +1,30 @@
+From: lx06-os
+Subject: [PATCH] fix(amlogic): axg: send the thermal calibration location to BL30
+
+The vendor BL31 sends SCPI command 0xC3 to BL30 at boot with the eFuse
+offset/size of the thermal sensor trim data ("thermal" 0x12/2) and its
+version byte ("thermalver" 0x11/1). BL30 reads those itself and stores
+them in AO_SEC_SD_CFG12 (0xff800230); its SCPI sensor handlers refuse to
+work while that register is zero, so with upstream BL31 the vendor
+kernel reports "chip is not trimmed" and mainline scpi-hwmon gets
+-EOPNOTSUPP. GXBB/GXL already make this call (aml_thermal_unknown(),
+with their own offsets); do the same on AXG with the AXG layout.
+
+Upstream: not submitted
+---
+--- a/plat/amlogic/axg/axg_bl31_setup.c	2026-12-18 03:00:58.609075137 +0000
++++ b/plat/amlogic/axg/axg_bl31_setup.c	2026-12-18 03:00:58.609949982 +0000
+@@ -167,4 +167,13 @@
+ 	gicv2_cpuif_enable();
+ 
+ 	axg_scp_boot();
++
++	/*
++	 * Tell BL30 where the thermal sensor calibration lives in eFuse
++	 * (vendor BL31 efuse items "thermal" 0x12/2 and "thermalver" 0x11/1).
++	 * BL30 then reads it and publishes it in AO_SEC_SD_CFG12 (0xff800230),
++	 * which it checks before answering SCPI sensor requests: without this
++	 * call the SoC temperature sensor is reported as untrimmed/unsupported.
++	 */
++	aml_scpi_unknown_thermal(0x12, 2, 0x11, 1);
+ }

@@ -1,0 +1,68 @@
+From: lx06-os
+Subject: [PATCH] wifi: rtw88: add a parameter to stay powered while idle
+
+mac80211 calls the device idle whenever it neither scans nor has a
+connection. The driver then powers the chip off, and the next use
+downloads the firmware and writes the register tables again. On an
+RTL8821CS (SDIO) that takes 0.66 s, and it happens twice on the way to a
+connection: before the scan and before the authentication.
+
+A device on mains power gains nothing from it. With disable_ips=Y the
+chip stays on until the interface goes down. Off by default. The reset
+after a firmware crash still powers the chip off.
+
+Upstream: not submitted
+---
+--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
+@@ -96,7 +96,7 @@
+ 		rtw_set_channel(rtwdev);
+ 
+ 	if ((changed & IEEE80211_CONF_CHANGE_IDLE) &&
+-	    (hw->conf.flags & IEEE80211_CONF_IDLE) &&
++	    (hw->conf.flags & IEEE80211_CONF_IDLE) && !rtw_disable_ips &&
+ 	    !test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
+ 		rtw_enter_ips(rtwdev);
+ 
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -21,6 +21,7 @@
+ #include "sdio.h"
+ #include "led.h"
+ 
++bool rtw_disable_ips;
+ bool rtw_disable_lps_deep_mode;
+ EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
+ bool rtw_bf_support = true;
+@@ -35,10 +36,12 @@
+  */
+ bool rtw_edcca_enabled = true;
+ 
++module_param_named(disable_ips, rtw_disable_ips, bool, 0644);
+ module_param_named(disable_lps_deep, rtw_disable_lps_deep_mode, bool, 0644);
+ module_param_named(support_bf, rtw_bf_support, bool, 0644);
+ module_param_named(debug_mask, rtw_debug_mask, uint, 0644);
+ 
++MODULE_PARM_DESC(disable_ips, "Set Y to keep the chip powered while idle, for faster connections");
+ MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
+ MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
+ MODULE_PARM_DESC(debug_mask, "Debugging mask");
+@@ -326,7 +329,7 @@
+ 	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev, ips_work);
+ 
+ 	mutex_lock(&rtwdev->mutex);
+-	if (rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE)
++	if ((rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE) && !rtw_disable_ips)
+ 		rtw_enter_ips(rtwdev);
+ 	mutex_unlock(&rtwdev->mutex);
+ }
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -41,6 +41,7 @@
+ #define RTW_TP_SHIFT			18 /* bytes/2s --> Mbps */
+ 
+ extern bool rtw_bf_support;
++extern bool rtw_disable_ips;
+ extern bool rtw_disable_lps_deep_mode;
+ extern unsigned int rtw_debug_mask;
+ extern bool rtw_edcca_enabled;

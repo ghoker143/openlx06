@@ -1,0 +1,23 @@
+#!/bin/sh
+# The same rootfs runs in both slots. Mark only the slot whose system partition is mounted.
+
+case "$1" in
+start)
+	slot=$(sed -n 's/.*rauc\.slot=\([AB]\).*/\1/p' /proc/cmdline)
+	case "$slot:$(cat /sys/class/ubi/ubi0/mtd_num)" in
+		A:5|B:7) ;;
+		*) echo 'slot: root partition mismatch'; exit 1 ;;
+	esac
+	grep -q '^ubi1:data /data ubifs rw,' /proc/mounts || { echo 'slot: persistent data unavailable'; exit 1; }
+	[ "$(cat /sys/class/mtd/mtd6/offset)" = "$((0x1500000))" ] || { echo 'slot: wrong env layout'; exit 1; }
+	key=BOOT_${slot}_LEFT
+	left=$(fw_printenv -n "$key" 2>/dev/null) || { echo "slot $slot: cannot read the U-Boot env"; exit 1; }
+	[ "$left" = 3 ] && exit 0
+	if fw_setenv "$key" 3; then
+		echo "slot $slot: marked good ($key $left -> 3)"
+	else
+		echo "slot $slot: mark-good failed"
+		exit 1
+	fi
+	;;
+esac

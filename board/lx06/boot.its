@@ -1,0 +1,27 @@
+/dts-v1/;
+/*
+ * LX06 native slots: U-Boot selects system0 or system1 (UBI) from the slot being booted.
+ * Kernel at 0x1000000: first RAM above the 16MB hwrom reservation, 2MB aligned, well below
+ * the FIT at loadaddr (0x3000000) as long as the decompressed Image stays < 32MB.
+ */
+/ {
+	description = "LX06 OS: mainline Linux (A/B)";
+	#address-cells = <1>;
+	images {
+		kernel {
+			data = /incbin/("Image.zst");
+			type = "kernel"; arch = "arm64"; os = "linux"; compression = "zstd";
+			load = <0x1000000>; entry = <0x1000000>;
+			hash { algo = "sha256"; };
+		};
+		fdt {
+			data = /incbin/("meson-axg-xiaomi-lx06.dtb");
+			type = "flat_dt"; arch = "arm64"; compression = "none";
+			hash { algo = "sha256"; };
+		};
+	};
+	configurations {
+		default = "lx06";
+		lx06 { kernel = "kernel"; fdt = "fdt"; };
+	};
+};

@@ -1,0 +1,16 @@
+config BR2_PACKAGE_LX06_MIOT
+	bool "lx06-miot"
+	depends on BR2_aarch64 && BR2_TOOLCHAIN_USES_MUSL
+	select BR2_PACKAGE_LX06_PLATFORM
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_CA_CERTIFICATES
+	help
+	  The speaker's link to Xiaomi's device cloud (the stock
+	  miio_client + miio_helper role): a persistent OT session
+	  (TLS-PSK), the speaker's own MIoT properties, remote control
+	  from the Mi Home app, aivs token renewal, and a local bus
+	  (/run/lx06/miot.sock) through which the gateway services (BLE
+	  Mesh, beacons, infrared) take cloud requests for their
+	  devices.

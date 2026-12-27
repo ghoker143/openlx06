@@ -1,0 +1,161 @@
+#!/bin/sh
+# Host side of the LX06 U-Boot rescue mode (board/lx06/uboot/lx06.env, "Rescue mode").
+#
+# Enter rescue: micro-USB to this host, hold vol- while plugging in the DC power (or `lx06-slot rescue` from a
+# running LX06 OS). The speaker shows up as fastboot device 1b8e:fada. Unplugging the USB cable leaves rescue and
+# boots normally.
+#
+#   lx06-rescue wait                     wait for the rescue device
+#   lx06-rescue log                      U-Boot console output since the last `log` (replaces the UART)
+#   lx06-rescue ramboot FIT              boot a ramboot FIT from RAM (images/ramboot.itb)
+#   lx06-rescue flash A|B BOOT.itb SYSTEM.ubi
+#                                        write a slot's kernel FIT and UBI system image, each read back and
+#                                        checked; the slot then gets one trial boot (marked good by S99slot)
+#   lx06-rescue fip FIP.bin [--yes]      update the boot firmware, in two runs with a reboot in between: the first
+#                                        writes copy 0 only, the second the other three, once copy 0 has started.
+#                                        Without --yes: show what it would do
+#   lx06-rescue run 'CMD'                run a U-Boot command (fastboot limits it to 56 characters)
+#   lx06-rescue continue | reboot        leave rescue: normal A/B boot, or reset
+#
+# A fastboot command is at most 64 bytes, so a SHA-256 travels as two env halves. Images are padded with 0xff to
+# a 2 KiB NAND page; the hash covers the padded image. Partition sizes are checked here and again by U-Boot.
+set -e
+FB=${FASTBOOT:-fastboot}
+die() { echo "lx06-rescue: $*" >&2; exit 1; }
+
+fb() { "$FB" "$@" 2>&1 | grep -v '^Finished\. Total time' || true; }
+
+# oem run with failure detection (fastboot prints FAILED); on failure show the U-Boot log
+oem() {
+	[ ${#1} -le 56 ] || die "command too long for fastboot: $1"
+	out=$("$FB" oem "run:$1" 2>&1) || { echo "$out" >&2; log >&2; die "failed: $1"; }
+	case $out in *FAILED*) echo "$out" >&2; log >&2; die "failed: $1" ;; esac
+}
+
+# the same, quietly, for a command that may fail
+try() {
+	out=$("$FB" oem "run:$1" 2>&1) || return 1
+	case $out in *FAILED*) return 1 ;; esac
+}
+
+log() {
+	"$FB" oem console 2>&1 | sed -n 's/^(bootloader) //p'
+}
+
+wait_dev() {
+	i=0
+	until "$FB" devices 2>/dev/null | grep -qi fastboot; do
+		i=$((i + 1)); [ $i -le 600 ] || die "no rescue device (hold vol- at power-on with USB plugged in)"
+		[ $i = 1 ] && echo "waiting for the LX06 rescue device (1b8e:fada)..."
+		sleep 0.2
+	done
+}
+
+# pad FILE MAX -> prints the padded temp file; checks the partition size
+pad() {
+	[ -f "$1" ] || die "no such file: $1"
+	sz=$(stat -c %s "$1"); p=$(( (sz + 2047) / 2048 * 2048 ))
+	[ "$p" -le "$2" ] || die "$1: $p bytes do not fit $(printf 0x%x "$2")"
+	t=$(mktemp); cp "$1" "$t"
+	[ "$p" = "$sz" ] || head -c $((p - sz)) /dev/zero | tr '\0' '\377' >> "$t"
+	echo "$t"
+}
+
+# stage FILE, then set rsha in U-Boot
+stage() {
+	h=$(sha256sum "$1" | cut -d' ' -f1)
+	fb stage "$1"
+	oem "setenv rs1 $(echo "$h" | cut -c1-32)"
+	oem "setenv rs2 $(echo "$h" | cut -c33-64)"
+	oem 'setenv rsha ${rs1}${rs2}'
+	echo "  staged $(basename "$2") ($(stat -c %s "$1") bytes, sha256 $h)"
+}
+
+# FIP copies: tpl is read-only in the DT, so chip offsets. BL2 leaves the copy it started in a register, and
+# U-Boot marks it good: 0x4c5847nn (lx06.env fip_good).
+FIP_STATE=0xff6345cc
+fip_offset() { printf '%x' $((0x800000 + $1 * 0x200000)); }
+
+# does copy $1 hold the staged FIP of $2 (hex) bytes? A copy that cannot be read does not
+fip_same() {
+	try "nand read 0x3000000 $(fip_offset "$1") $2" && try "hash -v sha256 0x3000000 $2 \${rsha}"
+}
+
+# the copy that is running, empty if unknown
+fip_running() {
+	log >/dev/null
+	oem "md.l $FIP_STATE 1"
+	log | sed -n 's/^ff6345cc: 4c58470\([0-3]\).*/\1/p'
+}
+
+fip_write() {
+	oem "nand erase $(fip_offset "$1") 200000"
+	oem "nand write 0x1000000 $(fip_offset "$1") $2"
+	fip_same "$1" "$2" || die "copy $1 differs after writing: do not reboot, run this again"
+	echo "copy $1 written and verified"
+}
+
+cmd=$1; [ $# -gt 0 ] && shift
+case $cmd in
+wait) wait_dev; "$FB" devices ;;
+log) wait_dev; log ;;
+ramboot)
+	[ -f "$1" ] || die "usage: lx06-rescue ramboot FIT"
+	[ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' ')" = d00dfeed ] || die "$1 is not a FIT"
+	[ "$(stat -c %s "$1")" -le $((0x4000000)) ] || die "$1 exceeds the 64 MiB download buffer"
+	wait_dev
+	fb stage "$1"
+	echo "booting $1 from RAM (the device leaves USB; watch the speaker / ssh)"
+	# bootm does not return: fastboot reports a lost device, which is the expected outcome
+	timeout 5 "$FB" oem run:'run ramboot' >/dev/null 2>&1 || true
+	;;
+flash)
+	slot=$1; boot=$2; sys=$3
+	case $slot in A) bmax=$((0x500000)) ;; B) bmax=$((0x600000)) ;; *) die "usage: lx06-rescue flash A|B BOOT.itb SYSTEM.ubi" ;; esac
+	[ -f "$boot" ] && [ -f "$sys" ] || die "usage: lx06-rescue flash A|B BOOT.itb SYSTEM.ubi"
+	[ "$(head -c 4 "$boot" | od -An -tx1 | tr -d ' ')" = d00dfeed ] || die "$boot is not a FIT"
+	[ "$(head -c 4 "$sys")" = UBI# ] || die "$sys is not a UBI image (use images/system.ubi)"
+	b=$(pad "$boot" $bmax); s=$(pad "$sys" $((0x2800000))); trap 'rm -f "$b" "$s"' EXIT
+	wait_dev
+	oem "setenv rslot $slot"
+	echo "slot $slot: system"
+	stage "$s" "$sys"; oem 'run rescue_flash_system'
+	echo "slot $slot: kernel FIT"
+	stage "$b" "$boot"; oem 'run rescue_flash_boot'
+	oem 'run rescue_activate'
+	log | grep 'lx06:' || true
+	echo "slot $slot written; '$0 reboot' starts its trial boot"
+	;;
+fip)
+	[ -f "$1" ] && case ${2:-} in ''|--yes) ;; *) false ;; esac || die "usage: lx06-rescue fip FIP.bin [--yes]"
+	[ "$(od -An -tx1 -j16 -N4 "$1" | tr -d ' ')" = 010064aa ] || die "$1 is not a FIP"
+	f=$(pad "$1" $((0x200000))); trap 'rm -f "$f"' EXIT
+	wait_dev
+	stage "$f" "$1"
+	len=$(printf '%x' "$(stat -c %s "$f")")
+	run=$(fip_running); old=
+	for c in 0 1 2 3; do fip_same $c "$len" || old="$old $c"; done
+	echo "running from copy ${run:-?}; copies that differ from $(basename "$1"):${old:- none}"
+	case $old in
+	'') echo 'nothing to do'; exit ;;
+	' 0'*) todo=0 ;;
+	*)	case $run in
+		0) todo=$old ;;
+		'') die "copy 0 has not started yet: '$0 reboot', then run this again from rescue mode" ;;
+		*) die "copy 0 did not start, the speaker runs from copy $run: write a FIP that works" ;;
+		esac ;;
+	esac
+	[ "${2:-}" = --yes ] || { echo "would write: $todo (add --yes)"; exit; }
+	# forget the running copy first: only a reset can prove the new one
+	[ "$todo" != 0 ] || oem "mw.l $FIP_STATE 0"
+	for c in $todo; do fip_write "$c" "$len"; done
+	if [ "$todo" = 0 ]; then
+		echo "now '$0 reboot'. If the speaker comes up, run this again from rescue mode for the other copies."
+		echo "If the new FIP hangs, BL2 takes copy 1 after 60 s (\`lx06-slot\` shows the copy)."
+	fi
+	;;
+run) wait_dev; oem "$1"; log ;;
+continue) wait_dev; fb continue ;;
+reboot) wait_dev; fb reboot ;;
+*) sed -n '2,/^set -e/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+esac

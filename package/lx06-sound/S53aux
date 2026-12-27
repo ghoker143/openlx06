@@ -1,0 +1,21 @@
+#!/bin/sh
+# lx06-aux: aux-in jack passthrough into lx06-sound (package/lx06-sound).
+
+DAEMON=/usr/sbin/lx06-aux
+PIDFILE=/run/lx06-aux.pid
+
+case "$1" in
+start)
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "aux: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

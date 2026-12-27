@@ -1,0 +1,47 @@
+From: lx06-os
+Subject: [PATCH] mtd: rawnand: meson: wait for ready after RESET
+
+meson_nfc_nand_cmd_function() only waits for R/B on READ0/PARAM, so the
+READID issued by nand_scan_ident() right after RESET can hit a busy chip
+and read garbage -> sporadic "nand_scan_ident() failed: -19" (seen 1/3
+boots on LX06 / TC58BVG0S3). Wait for ready after RESET.
+
+Upstream: not submitted
+---
+diff --git a/drivers/mtd/nand/raw/meson_nand.c b/drivers/mtd/nand/raw/meson_nand.c
+index 7e683f49..f0e0c17a 100644
+--- a/drivers/mtd/nand/raw/meson_nand.c
++++ b/drivers/mtd/nand/raw/meson_nand.c
+@@ -806,6 +806,8 @@ static int meson_nfc_write_oob(struct mtd_info *mtd, struct nand_chip *chip,
+ 	return nand_prog_page_end_op(chip);
+ }
+ 
++static void meson_nfc_wait_cmd_fifo(struct meson_nfc *nfc);
++
+ static void meson_nfc_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
+ 					int column, int page_addr)
+ {
+@@ -852,6 +854,23 @@ static void meson_nfc_nand_cmd_function(struct mtd_info *mtd, unsigned int comma
+ 			nand_exit_status_op(chip);
+ 		}
+ 	}
++
++	/*
++	 * RESET has no address cycles, so it never reached the wait above:
++	 * the following READID could hit the chip while it is still busy
++	 * (tRST) and return garbage, making nand_scan_ident() fail with
++	 * -ENODEV. Wait for ready like nand_command_lp() does.
++	 */
++	if (command == NAND_CMD_RESET) {
++		struct meson_nfc *nfc = nand_get_controller_data(chip);
++
++		meson_nfc_cmd_idle(nfc, NAND_TWB_TIME_CYCLE);
++		meson_nfc_cmd_idle(nfc, 0);
++		meson_nfc_cmd_idle(nfc, 0);
++		meson_nfc_wait_cmd_fifo(nfc);
++		nand_wait_ready(mtd);
++		nand_exit_status_op(chip);
++	}
+ }
+ 
+ static void meson_nfc_cmd_ctrl(struct mtd_info *mtd, int cmd, unsigned int ctrl)

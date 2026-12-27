@@ -1,0 +1,3 @@
+# Patch lines deliberately preserve upstream whitespace, including context
+# lines whose first character is a space. Do not normalize or lint their payload.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

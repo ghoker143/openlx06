@@ -1,0 +1,24 @@
+#!/bin/sh
+# Move the kernel log of a crash (ramoops, lost at power-off) to /data/crash; the newest 8 are kept.
+[ "$1" = start ] || exit 0
+dir=/data/crash
+set -- /sys/fs/pstore/dmesg-*
+[ -e "$1" ] || exit 0
+mkdir -p /run/lx06 && : > /run/lx06/booted	# no start-up light and sound (S05led, on-ready): it may be night
+grep -q '^ubi1:data /data ubifs rw,' /proc/mounts || { echo 'pstore: no persistent data, crash log left in /sys/fs/pstore'; exit 1; }
+mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+# shellcheck disable=SC2012 # our own file names
+last=$(ls "$dir" | sed -n 's/^0*\([0-9][0-9]*\)-.*/\1/p' | tail -n 1)
+n=$(printf %05d $((${last:-0} + 1)))	# no RTC: a counter, not a date
+for f; do
+	out=$dir/$n-${f##*/}.gz
+	if gzip -c "$f" > "$out.new" && mv "$out.new" "$out"; then
+		rm -f "$f"
+		echo "pstore: kernel crash log saved to $out"
+	else
+		rm -f "$out.new"
+	fi
+done
+# shellcheck disable=SC2012
+ls -r "$dir" | tail -n +9 | while read -r f; do rm -f "$dir/$f"; done
+sync

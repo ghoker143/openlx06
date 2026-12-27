@@ -1,0 +1,16 @@
+#!/bin/sh
+# lx06-audiod event hook: called as `event-hook wakeup angle=.. score=.. start=.. end=..`, `event-hook suspect ..`,
+# `event-hook vad begin|end|timeout|cancel`, `event-hook mute 0|1`. Default: drive the LED ring (lx06-led).
+case "$1" in
+wakeup)
+	a=-1
+	for kv in "$@"; do case "$kv" in angle=*) a=${kv#angle=} ;; esac; done
+	# a manual wake (button/app: score 0) has no direction
+	case " $* " in *" score=0 "*) a=-1 ;; esac
+	exec lx06-led wake "$a"
+	;;
+vad)
+	case "$2" in end|timeout|cancel) exec lx06-led capture-end ;; esac
+	;;
+mute) exec lx06-led mute "$2" ;;
+esac

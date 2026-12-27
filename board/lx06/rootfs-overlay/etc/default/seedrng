@@ -1,0 +1,2 @@
+# rootfs is read-only: keep the RNG seed on the persistent data volume (mounted by S00data)
+SEEDRNG_ARGS="--seed-dir=/data/seedrng"

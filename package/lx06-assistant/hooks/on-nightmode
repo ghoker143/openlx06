@@ -1,0 +1,4 @@
+#!/bin/sh
+# lx06-assistant night mode hook: $1 = current_light (night|normal), $2 = assistant state. Dims the LED ring.
+[ "$1" = night ] && exec lx06-led night 1
+exec lx06-led night 0

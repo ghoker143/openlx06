@@ -1,0 +1,22 @@
+#!/bin/sh
+# lx06-ir: infrared for the Mi Home remotes (package/lx06-ir) behind lx06-miot.
+
+DAEMON=/usr/sbin/lx06-ir
+PIDFILE=/run/lx06-ir.pid
+
+case "$1" in
+start)
+	[ -r /data/lx06/ot.id ] || { echo "ir: no /data/lx06/ot.id (no cloud), not started"; exit 0; }
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -S
+	echo "ir: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

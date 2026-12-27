@@ -1,0 +1,3 @@
+#!/bin/sh
+# lx06-assistant volume hook: $1 = new volume (0-100) after a key press or the app. Shows it on the LED ring.
+exec lx06-led volume "$1"

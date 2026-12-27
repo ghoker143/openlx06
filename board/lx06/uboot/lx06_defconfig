@@ -1,0 +1,150 @@
+CONFIG_ARM=y
+CONFIG_ARCH_MESON=y
+CONFIG_TEXT_BASE=0x01000000
+CONFIG_NR_DRAM_BANKS=1
+CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
+# 128MB board: s400 puts the early stack at 512MB (silent hang after BL31 hands over)
+CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x2000000
+# 128MB board: the s400 defaults (32MB malloc + 16MB assumed stack) made U-Boot's LMB reservation
+# reach down over BL31's 0x5000000 ("reserving fdt memory region failed ... -17")
+CONFIG_SYS_MALLOC_LEN=0x400000
+CONFIG_STACK_SIZE=0x200000
+CONFIG_ENV_SIZE=0x20000
+CONFIG_ENV_OFFSET=0x1500000
+CONFIG_ENV_OFFSET_REDUND=0x1580000
+CONFIG_DM_GPIO=y
+CONFIG_DEFAULT_DEVICE_TREE="amlogic/meson-axg-xiaomi-lx06"
+CONFIG_DM_RESET=y
+CONFIG_MESON_AXG=y
+CONFIG_SYS_LOAD_ADDR=0x3000000
+CONFIG_IDENT_STRING=" lx06"
+CONFIG_FIT=y
+# no per-image dump at bootm (~2.5KB of serial output = 0.2s at 115200)
+# CONFIG_FIT_PRINT is not set
+CONFIG_OF_BOARD_SETUP=y
+# CONFIG_DISPLAY_CPUINFO is not set
+CONFIG_MISC_INIT_R=y
+CONFIG_SYS_MAXARGS=32
+CONFIG_LOGLEVEL=6
+# boot time: caches before relocation (MESON_EARLY_CACHE, default y on AXG with patch 0004),
+# no full-chip BBT scan; bootstage for `bootstage report`
+CONFIG_BOOTSTAGE=y
+CONFIG_CMD_BOOTSTAGE=y
+# boot: A/B slots hold FIT images (kernel + DTB + initrd), see board/lx06/uboot/lx06.env
+# 0 still checks for a key once (tools/uart.py --break spams Enter on the banner)
+CONFIG_BOOTDELAY=0
+CONFIG_USE_BOOTCOMMAND=y
+CONFIG_BOOTCOMMAND="run fip_good; run rescue_check; run ab_boot"
+# CONFIG_DISTRO_DEFAULTS is not set
+# lx06.env scripts need hush (for/if); DISTRO_DEFAULTS used to pull it in
+CONFIG_HUSH_PARSER=y
+CONFIG_AUTOBOOT=y
+# CONFIG_BOOTSTD is not set
+# CONFIG_EFI_LOADER is not set
+# CONFIG_CMD_BOOTEFI is not set
+# CONFIG_CMD_ELF is not set
+# CONFIG_CMD_BOOTFLOW is not set
+# CONFIG_CMD_XIMG is not set
+# env: redundant, last MiB of boot0; only the A/B counters are imported from NAND, scripts always
+# come from the built-in default env (an old saveenv'd copy silently overrode a script fix once)
+CONFIG_ENV_SOURCE_FILE="lx06"
+# CONFIG_ENV_IS_NOWHERE is not set
+CONFIG_ENV_IS_IN_NAND=y
+CONFIG_ENV_REDUNDANT=y
+CONFIG_ENV_RANGE=0x80000
+CONFIG_ENV_WRITEABLE_LIST=y
+CONFIG_ENV_FLAGS_LIST_STATIC="BOOT_ORDER:sw,BOOT_A_LEFT:sw,BOOT_B_LEFT:sw,BOOT_RESCUE:sw"
+CONFIG_ENV_RELOC_GD_ENV_ADDR=y
+# commands
+# CONFIG_CMD_BDI is not set
+# CONFIG_CMD_IMI is not set
+# CONFIG_CMD_LOADS is not set
+# CONFIG_CMD_LOADB is not set
+# CONFIG_CMD_LZMADEC is not set
+# CONFIG_CMD_UNZIP is not set
+# CONFIG_CMD_RANDOM is not set
+# CONFIG_CMD_ITEST is not set
+# CONFIG_CMD_NET is not set
+CONFIG_CMD_GPIO=y
+CONFIG_CMD_MTD=y
+CONFIG_CMD_NAND=y
+CONFIG_CMD_SETEXPR=y
+CONFIG_CMD_HASH=y
+CONFIG_HASH_VERIFY=y
+CONFIG_CMD_MEMINFO=y
+CONFIG_CMD_MESON_AMLKEY=y
+# dev loop: chainload a test U-Boot from boot0 with `dcache off; icache off; go`
+CONFIG_CMD_CACHE=y
+CONFIG_OF_CONTROL=y
+# CONFIG_NET is not set
+# NAND (vendor layout: BCH8, 512B steps; ECC set in DT)
+CONFIG_MTD=y
+CONFIG_DM_MTD=y
+CONFIG_MTD_RAW_NAND=y
+CONFIG_NAND_MESON=y
+CONFIG_NAND_MESON_SKIP_BBTSCAN=y
+# CONFIG_MMC is not set
+CONFIG_I2C=y
+CONFIG_PINCTRL=y
+CONFIG_PINCTRL_MESON_AXG=y
+CONFIG_MESON_SERIAL=y
+CONFIG_DEBUG_UART_BASE=0xff803000
+CONFIG_DEBUG_UART_CLOCK=24000000
+CONFIG_DEBUG_UART=y
+CONFIG_DEBUG_UART_ANNOUNCE=y
+CONFIG_DEBUG_UART_SKIP_INIT=y
+# CONFIG_FS_FAT is not set
+# CONFIG_FS_EXT4 is not set
+# CONFIG_LZMA is not set
+# slot A FIT kernel is zstd (-22: 3.55MB vs gzip -9 4.15MB); full (non-minified) decoder.
+# GZIP stays for anything else that boots through bootm.
+CONFIG_ZSTD=y
+# CONFIG_ZSTD_LIB_MINIFY is not set
+# zstd copies literals/matches with variable-length memcpy: the generic C memcpy goes bytewise on
+# unaligned data (decode of the 9.4MB Image 0.59s -> 0.30s with the assembly versions)
+CONFIG_USE_ARCH_MEMCPY=y
+CONFIG_USE_ARCH_MEMSET=y
+# A113X has the ARMv8 crypto extensions (sha1/sha2): FIT sha256 ~2x faster
+CONFIG_ARMV8_CRYPTO=y
+# BL2 leaves the watchdog running (60 s); U-Boot services it, also in rescue mode, and Linux takes it over
+CONFIG_WDT=y
+CONFIG_WDT_MESON_GXBB=y
+CONFIG_WATCHDOG_TIMEOUT_MSECS=60000
+# rescue mode (lx06.env rescue_check): hold vol- at power-on with a host on the micro-USB port -> fastboot
+# on the dwc2 OTG controller. Cable presence = USB2 PHY session-valid (patch 0006, also ends fastboot on unplug).
+CONFIG_DM_REGULATOR=y
+CONFIG_DM_REGULATOR_FIXED=y
+CONFIG_ADC=y
+CONFIG_SARADC_MESON=y
+CONFIG_CMD_ADC=y
+CONFIG_PHY=y
+CONFIG_MESON_GXL_USB_PHY=y
+CONFIG_USB=y
+CONFIG_DM_USB=y
+CONFIG_DM_USB_GADGET=y
+CONFIG_USB_DWC3=y
+# CONFIG_USB_DWC3_GADGET is not set
+# CONFIG_USB_XHCI_HCD is not set
+CONFIG_USB_DWC3_MESON_GXL=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_GADGET_MANUFACTURER="lx06"
+CONFIG_USB_GADGET_VENDOR_NUM=0x1b8e
+CONFIG_USB_GADGET_PRODUCT_NUM=0xfada
+CONFIG_USB_GADGET_DWC2_OTG=y
+CONFIG_USB_GADGET_DOWNLOAD=y
+CONFIG_USB_FUNCTION_FASTBOOT=y
+CONFIG_CMD_FASTBOOT=y
+# 64MB download buffer between the hwrom reservation and BL31 (0x5000000); ramboot FITs load their
+# kernel above BL31 (0x5400000) so the FIT can be booted in place
+CONFIG_FASTBOOT_BUF_ADDR=0x1000000
+CONFIG_FASTBOOT_BUF_SIZE=0x4000000
+# CONFIG_FASTBOOT_FLASH is not set
+CONFIG_FASTBOOT_OEM_RUN=y
+# no UART after the fly-wire goes: `fastboot oem console` returns the recorded U-Boot log
+CONFIG_CONSOLE_RECORD=y
+CONFIG_CONSOLE_RECORD_OUT_SIZE=0x4000
+CONFIG_FASTBOOT_CMD_OEM_CONSOLE=y
+# rescue indicator (lx06.env rescue_led_on): aw20054 LED driver on i2c_AO
+CONFIG_DM_I2C=y
+CONFIG_SYS_I2C_MESON=y
+CONFIG_CMD_I2C=y

@@ -1,0 +1,13 @@
+#!/bin/sh
+# lx06-assistant is connected to the cloud: the first time after power-on, end the start-up animation (S05led) with the
+# stock start-up sound. Silent in night mode / do-not-disturb, and when the network took over 2 minutes.
+[ -e /run/lx06/booted ] && exit 0
+: > /run/lx06/booted
+up=$(cut -d. -f1 /proc/uptime)
+sleep 2		# the clock was set just now; lx06-miot works out the night state again
+sound=/data/lx06/sound/bootup.opus
+if [ "$up" -lt 120 ] && [ -f $sound ] && ! grep -qE '^(sleep_mode|current_total)=night' /run/lx06/nightmode.state; then
+	lx06-led boot 2
+	lx06-play -c voice $sound
+fi
+lx06-led boot 0

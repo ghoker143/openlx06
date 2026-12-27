@@ -1,0 +1,15 @@
+config BR2_PACKAGE_LX06_ALARM
+	bool "lx06-alarm"
+	depends on BR2_PACKAGE_LX06_SOUND
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_OPUS
+	select BR2_PACKAGE_MPG123
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_CA_CERTIFICATES
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_LIBCURL_FORCE_TLS
+	help
+	  Alarms and timers: Alerts.* directives from the speech cloud
+	  (forwarded by lx06-assistant) and local requests on
+	  /run/lx06/alarm.sock; rings through lx06-sound, stops on any
+	  key, the wake word or MIoT action 6.1.

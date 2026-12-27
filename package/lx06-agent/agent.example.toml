@@ -1,0 +1,38 @@
+# lx06-agent settings: copy to /data/lx06/agent/agent.toml (mode 0600, owner lx-agent), and set
+# "brain = agent" in /data/lx06/assistant.conf. While the agent is not running, Xiaomi answers.
+
+# anthropic | openai-responses | openai-chat (what most other vendors speak)
+provider = "openai-chat"
+model = "your-model-id"
+base_url = "https://api.example.com/v1"    # omit for the provider's own endpoint
+api_key = ""
+
+# effort = "none"        # reasoning effort, passed on as the provider spells it. Thinking costs a second or more,
+#                        # even where the provider hides it: see "thinking=" in the log
+# max_tokens = 4096
+# context = 128000       # the model's context in tokens; without it the provider is asked, else 128000 is assumed;
+#                        # a conversation is summarized when it takes 60% of it
+# timeout = 25           # seconds per model request
+# web_search = false     # no web search. Otherwise the endpoints here are asked now and then whether they have one of
+#                        # their own (Responses, Messages or Chat Completions); the admin page shows what was found
+# max_volume = 80
+
+# Automations that wait, count or combine conditions are scripts, written once by a model that has time to think.
+# What is not given here is as above.
+# [script]
+# model = "a stronger model"    # also provider, base_url, api_key
+# effort = "high"               # the most the model takes, e.g. "max"
+# max_tokens = 32000            # thinking included
+
+# Music from your own Music Assistant server instead of Xiaomi. The token belongs to a user made for the speaker, who
+# may browse the library and control players. lx06-dlna makes the speaker appear there as a player.
+# [music]
+# url = "http://192.168.1.2:8095"    # with the port
+# token = ""
+
+# Other MCP clients may use the speaker's tools over MCP: http://<speaker>:8765/mcp, plain HTTP,
+# "Authorization: Bearer <token>". Nothing listens without clients. A token: openssl rand -hex 24
+# [mcp]
+# listen = "0.0.0.0:8765"
+# [mcp.clients]
+# laptop = "the token"

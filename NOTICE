@@ -1,0 +1,83 @@
+OpenLX06
+Copyright 2026 OpenLX06 contributors
+
+LICENSING SCOPE
+
+Original project files are licensed under AGPL-3.0-only. This does not
+relicense third-party works, upstream projects, or files explicitly marked
+with another license. The authoritative per-file declarations are in source
+headers and REUSE.toml. Complete license texts are in LICENSES/.
+
+UPSTREAM PROJECTS AND PATCH TARGETS
+
+Buildroot is an unmodified submodule at the revision recorded in the gitlink.
+Source: https://gitlab.com/buildroot.org/buildroot.git
+License: GPL-2.0-or-later (Buildroot itself); downloaded packages retain their
+own licenses. Buildroot license texts are not duplicated in this repository.
+
+Patches under board/lx06/patches/linux/ target Linux and remain
+GPL-2.0-only. Source: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+
+Patches under board/lx06/patches/uboot/ and package/lx06-spl/ target U-Boot
+and remain GPL-2.0-or-later; device-tree portions may alternatively be used
+under MIT as marked in their SPDX headers.
+Sources: https://source.denx.de/u-boot/u-boot.git and
+https://github.com/jbrun3t/u-boot (LX06_SPL_VERSION records the exact revision).
+
+Patches under board/lx06/patches/arm-trusted-firmware/ target Arm Trusted
+Firmware and remain BSD-3-Clause.
+Source: https://git.trustedfirmware.org/TF-A/trusted-firmware-a.git
+
+Patches under package/lx06-scp/ target the Amlogic SCP Zephyr application and
+remain Apache-2.0. The application revision, Zephyr, CMSIS, and SDK revisions
+are recorded in package/lx06-scp/lx06-scp.mk.
+Sources: https://github.com/jbrun3t/amlogic-scp-zephyr
+https://github.com/zephyrproject-rtos/zephyr
+https://github.com/zephyrproject-rtos/CMSIS_6
+https://github.com/zephyrproject-rtos/sdk-ng
+
+board/lx06/patches/speexdsp/ contains the upstream SpeexDSP commit identified
+by its Upstream header and retains the SpeexDSP BSD-3-Clause license.
+Source: https://github.com/xiph/speexdsp
+
+The two LX06 device-tree files retain their explicit GPL-2.0-or-later OR MIT
+licensing. Original copyright and SPDX notices inside all patches are preserved.
+
+DERIVED SOURCE FILES
+
+package/lx06-audiod/src/aec.c is derived from the floating-point MDF echo
+canceller in SpeexDSP 1.2.1 (libspeexdsp/mdf.c).
+Copyright 2003-2008 Jean-Marc Valin.
+License: BSD-3-Clause. The original copyright and license header is retained
+in the file.
+Source: https://github.com/xiph/speexdsp
+
+package/lx06-dlna/xml/ contains service descriptions derived from tiny-dlna,
+with local modifications. package/lx06-dlna/src/ssdp.rs is also derived from
+tiny-dlna. These files remain MIT-licensed.
+Copyright 2017 Hugo Wang.
+The original license is retained at package/lx06-dlna/xml/LICENSE.tiny-dlna.
+Source: https://github.com/mitnk/tiny-dlna
+
+DOWNLOADED DEPENDENCIES
+
+Rust crates and Buildroot packages are downloaded from their upstream sources
+at locked versions. They are separate works under their own licenses. Cargo
+lockfiles, Buildroot package metadata, hashes, and `make legal-info` provide
+the corresponding machine-readable source and licensing information.
+
+LOCAL, NON-REDISTRIBUTABLE INPUTS
+
+No factory firmware, proprietary model, prompt audio, DSP blob, device key,
+credential, certificate, or extracted vendor image is included. Files created
+under vendor/ and local/ are excluded from version control. Extraction tools
+are intended to process a backup lawfully obtained from the user's own device;
+their outputs must not be redistributed unless the user independently has the
+right to do so.
+
+TRADEMARKS
+
+OpenLX06 is independent and is not affiliated with, endorsed by, or supported
+by Xiaomi. Xiaomi, XiaoAi, Mi Home, and other product names are used only for
+nominative hardware and protocol compatibility identification. No Xiaomi logo
+or brand artwork is included. All trademarks belong to their respective owners.

@@ -1,0 +1,29 @@
+#!/bin/sh
+# lx06-led: LED ring daemon (package/lx06-led). Early, before the slow Wi-Fi start: it shows the start-up animation
+# until lx06-assistant is online (its on-ready hook). Not after a crash (S03pstore): that restart stays dark and silent.
+# Wake direction calibration (defaults in lx06-led: angle 0 at LED 9, counter-clockwise); override in
+# /data/etc/default/led with LED_OPTS="-a <led> -c|-C".
+
+DAEMON=/usr/bin/lx06-led
+PIDFILE=/run/lx06-led.pid
+LED_OPTS=
+# shellcheck source=/dev/null
+[ -f /data/etc/default/led ] && . /data/etc/default/led
+
+case "$1" in
+start)
+	# shellcheck disable=SC2086 # we need the word splitting
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -d -L $LED_OPTS
+	echo "led: started"
+	[ -e /run/lx06/booted ] || (i=0; while [ $i -lt 30 ] && ! lx06-led boot 1; do sleep 0.1; i=$((i + 1)); done) &
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

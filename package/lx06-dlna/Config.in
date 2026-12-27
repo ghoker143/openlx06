@@ -1,0 +1,9 @@
+config BR2_PACKAGE_LX06_DLNA
+	bool "lx06-dlna"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	depends on BR2_PACKAGE_LX06_AGENT # its user
+	select BR2_PACKAGE_HOST_RUSTC
+	help
+	  Makes the speaker a DLNA renderer: music servers and phone
+	  apps on the network can play on it. The sound goes through
+	  lx06-assistant.

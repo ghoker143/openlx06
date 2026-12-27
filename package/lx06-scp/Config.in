@@ -1,0 +1,8 @@
+config BR2_PACKAGE_LX06_SCP
+	bool "lx06-scp"
+	depends on BR2_aarch64
+	depends on BR2_HOSTARCH = "x86_64" # toolchain of the Zephyr SDK
+	help
+	  BL30: Zephyr firmware for the SCP, the Cortex-M3 that looks
+	  after CPU frequency and voltage, core power and reset. Needs a
+	  BL31 built with AML_SCP_BL301=0. Installs images/lx06-scp.bin.

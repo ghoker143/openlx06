@@ -1,0 +1,216 @@
+From: lx06-os
+Subject: [PATCH] iio: adc: meson-saradc: read the AXG temperature sensor
+
+The temperature sensor of the AXG sits on channel 6 of the SAR ADC. So far
+only the SCP (BL30) read it, for SCPI, while Linux read the other channels.
+Both take turns through two flags in one register, KERNEL_BUSY and BL30_BUSY
+in DELAY, which both sides read, modify and write back: one can lose or
+restore the flag of the other. Amlogic's BL30 could also deadlock with this
+driver until the next reset, which stopped adc-keys.
+
+Read the sensor here instead. Nobody asks the SCP any more, so it stays away
+from the ADC, and the lock of this driver is all it takes.
+
+The register sequence and the conversion are those of Amlogic's AXG BL30:
+(reading - reading at 27 degrees) / 17 + 27, with the sensor coefficient in
+REG11 and its own reference calibration in REG13 while it is sampled. The
+calibration comes from AO_SEC_SD_CFG12, which the firmware fills from the
+eFuse. Boards opt in with "amlogic,ao-secure", the phandle of that syscon.
+
+Upstream: not submitted
+---
+--- a/drivers/iio/adc/meson_saradc.c
++++ b/drivers/iio/adc/meson_saradc.c
+@@ -154,6 +154,8 @@
+  * GXBB and newer.
+  */
+ #define MESON_SAR_ADC_REG11					0x2c
++	#define MESON_SAR_ADC_REG11_AXG_TS_UNKNOWN		(BIT(21) | BIT(19))
++	#define MESON_SAR_ADC_REG11_AXG_TS_C_MASK		GENMASK(18, 14)
+ 	#define MESON_SAR_ADC_REG11_BANDGAP_EN			BIT(13)
+ 	#define MESON_SAR_ADC_REG11_CMV_SEL			BIT(6)
+ 	#define MESON_SAR_ADC_REG11_VREF_VOLTAGE		BIT(5)
+@@ -179,6 +181,18 @@
+ #define MESON_SAR_ADC_EFUSE_BYTE3_UPPER_ADC_VAL			GENMASK(6, 0)
+ #define MESON_SAR_ADC_EFUSE_BYTE3_IS_CALIBRATED			BIT(7)
+ 
++/*
++ * AXG: the firmware copies the calibration from the eFuse to AO_SEC_SD_CFG12
++ * (offset in the "amlogic,meson-gx-ao-secure" syscon).
++ */
++#define MESON_AXG_AO_SEC_SD_CFG12				0xf0
++	#define MESON_AXG_TS_CALIB_VERSION			GENMASK(31, 24)
++	#define MESON_AXG_TS_CALIB_VREF				GENMASK(23, 19)
++	#define MESON_AXG_TS_CALIB_VALID			BIT(15)
++	/* reading at 27 degrees Celsius, in steps of 4 */
++	#define MESON_AXG_TS_CALIB_ADC_VAL			GENMASK(14, 5)
++	#define MESON_AXG_TS_CALIB_TS_C				GENMASK(4, 0)
++
+ #define MESON_HHI_DPLL_TOP_0					0x318
+ #define MESON_HHI_DPLL_TOP_0_TSC_BIT4				BIT(9)
+ 
+@@ -323,6 +337,7 @@
+ 	unsigned int				resolution;
+ 	const struct regmap_config		*regmap_config;
+ 	u8					temperature_trimming_bits;
++	bool					has_axg_temp_sensor;
+ 	unsigned int				temperature_multiplier;
+ 	unsigned int				temperature_divider;
+ 	u8					disable_ring_counter;
+@@ -359,6 +374,7 @@
+ 	bool					temperature_sensor_calibrated;
+ 	u8					temperature_sensor_coefficient;
+ 	u16					temperature_sensor_adc_val;
++	u8					temperature_sensor_vref;
+ 	enum meson_sar_adc_chan7_mux_sel	chan7_mux_sel;
+ };
+ 
+@@ -467,7 +483,11 @@
+ 
+ 	fifo_val = FIELD_GET(MESON_SAR_ADC_FIFO_RD_SAMPLE_VALUE_MASK, regval);
+ 	fifo_val &= GENMASK(priv->param->resolution - 1, 0);
+-	*val = meson_sar_adc_calib_val(indio_dev, fifo_val);
++	if (chan->type == IIO_TEMP && priv->param->has_axg_temp_sensor)
++		/* has a calibration of its own */
++		*val = fifo_val;
++	else
++		*val = meson_sar_adc_calib_val(indio_dev, fifo_val);
+ 
+ 	return 0;
+ }
+@@ -619,6 +639,25 @@
+ 	mutex_unlock(&priv->lock);
+ }
+ 
++/*
++ * The AXG temperature sensor needs another reference voltage calibration than
++ * the external channels, which run with 0.
++ */
++static void meson_sar_adc_set_vref_calib(struct iio_dev *indio_dev,
++					 const struct iio_chan_spec *chan,
++					 u8 vref)
++{
++	struct meson_sar_adc_priv *priv = iio_priv(indio_dev);
++
++	if (chan->type != IIO_TEMP || !priv->param->has_axg_temp_sensor)
++		return;
++
++	regmap_update_bits(priv->regmap, MESON_SAR_ADC_REG13,
++			   MESON_SAR_ADC_REG13_12BIT_CALIBRATION_MASK,
++			   FIELD_PREP(MESON_SAR_ADC_REG13_12BIT_CALIBRATION_MASK,
++				      vref));
++}
++
+ static void meson_sar_adc_clear_fifo(struct iio_dev *indio_dev)
+ {
+ 	struct meson_sar_adc_priv *priv = iio_priv(indio_dev);
+@@ -655,11 +694,15 @@
+ 	meson_sar_adc_set_averaging(indio_dev, chan, avg_mode, avg_samples);
+ 
+ 	meson_sar_adc_enable_channel(indio_dev, chan);
++	meson_sar_adc_set_vref_calib(indio_dev, chan,
++				     priv->temperature_sensor_vref);
+ 
+ 	meson_sar_adc_start_sample_engine(indio_dev);
+ 	ret = meson_sar_adc_read_raw_sample(indio_dev, chan, val);
+ 	meson_sar_adc_stop_sample_engine(indio_dev);
+ 
++	meson_sar_adc_set_vref_calib(indio_dev, chan, 0);
++
+ 	meson_sar_adc_unlock(indio_dev);
+ 
+ 	if (ret) {
+@@ -842,6 +885,56 @@
+ 	return 0;
+ }
+ 
++static int meson_sar_adc_axg_temp_sensor_init(struct iio_dev *indio_dev)
++{
++	struct meson_sar_adc_priv *priv = iio_priv(indio_dev);
++	struct device *dev = indio_dev->dev.parent;
++	struct regmap *ao_secure;
++	u32 calib, version;
++	int ret;
++
++	/* without the property the temperature sensor is left to the SCP */
++	if (!of_property_present(dev->of_node, "amlogic,ao-secure"))
++		return 0;
++
++	ao_secure = syscon_regmap_lookup_by_phandle(dev->of_node, "amlogic,ao-secure");
++	if (IS_ERR(ao_secure))
++		return dev_err_probe(dev, PTR_ERR(ao_secure),
++				     "failed to get amlogic,ao-secure regmap\n");
++
++	ret = regmap_read(ao_secure, MESON_AXG_AO_SEC_SD_CFG12, &calib);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read temperature calibration\n");
++
++	version = FIELD_GET(MESON_AXG_TS_CALIB_VERSION, calib);
++	switch (version) {
++	/* the versions Amlogic's firmware knows */
++	case 0x05 ... 0x07:
++	case 0x09 ... 0x0b:
++	case 0x0d ... 0x0f:
++	case 0x40:
++	case 0xa0:
++	case 0xc0:
++		break;
++	default:
++		calib = 0;
++	}
++
++	if (!(calib & MESON_AXG_TS_CALIB_VALID)) {
++		dev_warn(dev, "no temperature calibration (version 0x%02x)\n", version);
++		return 0;
++	}
++
++	priv->temperature_sensor_calibrated = true;
++	priv->temperature_sensor_coefficient = FIELD_GET(MESON_AXG_TS_CALIB_TS_C, calib);
++	priv->temperature_sensor_adc_val = FIELD_GET(MESON_AXG_TS_CALIB_ADC_VAL, calib) * 4;
++	priv->temperature_sensor_vref = FIELD_GET(MESON_AXG_TS_CALIB_VREF, calib) * 2;
++	if (!priv->temperature_sensor_vref && version == 0xc0)
++		priv->temperature_sensor_vref = 0x1e;
++
++	return 0;
++}
++
+ static int meson_sar_adc_init(struct iio_dev *indio_dev)
+ {
+ 	struct meson_sar_adc_priv *priv = iio_priv(indio_dev);
+@@ -940,7 +1033,14 @@
+ 	regval |= MESON_SAR_ADC_AUX_SW_XP_DRIVE_SW;
+ 	regmap_write(priv->regmap, MESON_SAR_ADC_AUX_SW, regval);
+ 
+-	if (priv->temperature_sensor_calibrated) {
++	if (priv->temperature_sensor_calibrated && priv->param->has_axg_temp_sensor) {
++		regmap_update_bits(priv->regmap, MESON_SAR_ADC_REG11,
++				   MESON_SAR_ADC_REG11_AXG_TS_UNKNOWN |
++				   MESON_SAR_ADC_REG11_AXG_TS_C_MASK,
++				   MESON_SAR_ADC_REG11_AXG_TS_UNKNOWN |
++				   FIELD_PREP(MESON_SAR_ADC_REG11_AXG_TS_C_MASK,
++					      priv->temperature_sensor_coefficient));
++	} else if (priv->temperature_sensor_calibrated) {
+ 		regmap_set_bits(priv->regmap, MESON_SAR_ADC_DELTA_10,
+ 				MESON_SAR_ADC_DELTA_10_TS_REVE1);
+ 		regmap_set_bits(priv->regmap, MESON_SAR_ADC_DELTA_10,
+@@ -1258,6 +1358,9 @@
+ 	.has_vref_select = true,
+ 	.vref_select = VREF_VDDA,
+ 	.cmv_select = 1,
++	.has_axg_temp_sensor = true,
++	.temperature_multiplier = 1,
++	.temperature_divider = 17,
+ };
+ 
+ static const struct meson_sar_adc_param meson_sar_adc_g12a_param = {
+@@ -1432,6 +1535,10 @@
+ 		ret = meson_sar_adc_temp_sensor_init(indio_dev);
+ 		if (ret)
+ 			return ret;
++	} else if (priv->param->has_axg_temp_sensor) {
++		ret = meson_sar_adc_axg_temp_sensor_init(indio_dev);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	if (priv->temperature_sensor_calibrated) {

@@ -1,0 +1,210 @@
+From 7757a899c08baa06a9574bf67d75241338085a67 Mon Sep 17 00:00:00 2001
+From: ghoker143 <ghoker51@protonmail.com>
+Date: Thu, 17 Dec 2026 12:01:44 +0000
+Subject: [PATCH] cmd: meson: amlkey - load vendor NAND key area into BL31
+ secure storage
+
+Vendor Amlogic kernels read unifykeys (MACs, deviceid) via BL31 secure
+storage, which the vendor U-Boot fills at boot (amlkey_init). Do the same:
+find the newest "nkey" copy in the reserved area, hand it to BL31.
+
+Upstream: not submitted
+---
+ cmd/Kconfig        |   7 ++
+ cmd/meson/Makefile |   1 +
+ cmd/meson/amlkey.c | 159 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 167 insertions(+)
+ create mode 100644 cmd/meson/amlkey.c
+
+diff --git a/cmd/Kconfig b/cmd/Kconfig
+index ff90a870..8cc58d8b 100644
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -3236,6 +3236,13 @@ config CMD_MESON
+ 	help
+ 	  Enable useful commands for the Meson Soc family developed by Amlogic Inc.
+ 
++config CMD_MESON_AMLKEY
++	bool "amlkey: hand the vendor NAND key area to BL31 secure storage"
++	depends on CMD_MESON && MTD_RAW_NAND && ARM_SMCCC
++	help
++	  Needed to boot Amlogic vendor kernels that read unifykeys (MAC
++	  addresses, device ids) through BL31 secure storage.
++
+ config CMD_SPAWN
+ 	bool "spawn and wait commands"
+ 	depends on UTHREAD
+diff --git a/cmd/meson/Makefile b/cmd/meson/Makefile
+index ee26c175..b9e4217e 100644
+--- a/cmd/meson/Makefile
++++ b/cmd/meson/Makefile
+@@ -3,3 +3,4 @@
+ # Copyright (c) 2022, SberDevices. All rights reserved.
+ 
+ obj-y += sm.o
++obj-$(CONFIG_CMD_MESON_AMLKEY) += amlkey.o
+diff --git a/cmd/meson/amlkey.c b/cmd/meson/amlkey.c
+new file mode 100644
+index 00000000..5c277d61
+--- /dev/null
++++ b/cmd/meson/amlkey.c
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Hand the Amlogic NAND key area ("nkey") to BL31 secure storage, like the vendor
++ * U-Boot's amlkey_init() does, so a vendor kernel can read its unifykeys (MACs,
++ * deviceid, ...). Read-only on NAND.
++ *
++ * Vendor reserved-area format (aml_nand rsv): key area = blocks 32..39, each copy
++ * starts at a block; per-page OOB user bytes = { "nkey", u16 ec, u16 timestamp:15 |
++ * status:1 }; the copy with the highest timestamp is valid. Payload 0x8000 bytes
++ * starting with "AMLSECURITY"; BL31 must be told 0x7ffc (it accepts 0x8000 but then
++ * finds no keys). BL31 takes only one notify per power cycle. BL31 SMCs (Amlogic): 0x82000025 storage block base,
++ * 0x82000027 block size, 0x8200006a set enc type (0), 0x82000069 notify_ex(size, 0)
++ * -- the same order as the vendor amlkey_init().
++ */
++#include <command.h>
++#include <cpu_func.h>
++#include <malloc.h>
++#include <nand.h>
++#include <linux/arm-smccc.h>
++#include <linux/mtd/mtd.h>
++#include <linux/string.h>
++
++#define AMLKEY_SMC_IN_BASE	0x82000023
++#define AMLKEY_SMC_OUT_BASE	0x82000024
++#define AMLKEY_SMC_QUERY	0x82000060
++#define AMLKEY_SMC_BLOCK_BASE	0x82000025
++#define AMLKEY_SMC_BLOCK_SIZE	0x82000027
++#define AMLKEY_SMC_NOTIFY_EX	0x82000069
++#define AMLKEY_SMC_SET_ENCTYPE	0x8200006a	/* vendor: DT unifykey-encrypt, -1 -> 0 */
++#define AMLKEY_MAGIC		0x534c4d41	/* "AMLSECURITY" header of the raw key area */
++#define AMLKEY_SIZE		0x8000
++#define AMLKEY_NOTIFY_SIZE	0x7ffc	/* what the vendor passes; BL31 ignores 0x8000 */
++
++static unsigned long smc1(unsigned long id, unsigned long a1, unsigned long a2)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(id, a1, a2, 0, 0, 0, 0, 0, &res);
++	return res.a0;
++}
++
++/* like the vendor kernel's secure_storage_query(): in = { u32 namelen, name }, out = u32 */
++static int amlkey_query(const char *name)
++{
++	ulong in = smc1(AMLKEY_SMC_IN_BASE, 0, 0), out = smc1(AMLKEY_SMC_OUT_BASE, 0, 0), ret;
++	u32 len = strlen(name);
++
++	if (!in || in == 0xffffffffUL || !out || out == 0xffffffffUL)
++		return CMD_RET_FAILURE;
++	*(u32 *)in = len;
++	memcpy((void *)(in + 4), name, len);
++	flush_dcache_range(in & ~63UL, ALIGN(in + 4 + len, 64));
++	invalidate_dcache_range(out & ~63UL, ALIGN(out + 64, 64));
++	ret = smc1(AMLKEY_SMC_QUERY, 0, 0);
++	invalidate_dcache_range(out & ~63UL, ALIGN(out + 64, 64));
++	printf("amlkey: query %s -> ret %lx out %08x (in %lx out %lx)\n", name, ret,
++	       *(u32 *)out, in, out);
++	return CMD_RET_SUCCESS;
++}
++
++static int do_amlkey(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
++{
++	ulong first = 32, last = 39, blk, best = 0, base, size, ret;
++	int best_ts = -1, dry = argc > 1 && !strcmp(argv[1], "-n");
++	ulong maddr = 0, msize = 0, nsize = AMLKEY_NOTIFY_SIZE;
++	struct mtd_info *mtd = get_nand_dev_by_index(0);
++	u8 oob[8], *page, *buf;
++
++	if (argc == 2 && argv[1][0] != '-')
++		nsize = hextoul(argv[1], NULL);	/* length passed to BL31 */
++	if (argc == 3 && !strcmp(argv[1], "q"))
++		return amlkey_query(argv[2]);
++	if (argc == 4 && !strcmp(argv[1], "-m")) {
++		maddr = hextoul(argv[2], NULL);
++		msize = hextoul(argv[3], NULL);
++	}
++	if (!mtd)
++		return CMD_RET_FAILURE;
++	page = malloc(mtd->writesize);
++	buf = malloc(AMLKEY_SIZE);
++	if (!page || !buf)
++		return CMD_RET_FAILURE;
++	if (msize) {
++		if (msize > AMLKEY_SIZE)
++			goto fail;
++		memset(buf, 0, AMLKEY_SIZE);
++		memcpy(buf, (void *)maddr, msize);
++		printf("amlkey: using %lx bytes from memory %lx\n", msize, maddr);
++		goto smc;
++	}
++
++	for (blk = first; blk <= last; blk++) {
++		struct mtd_oob_ops ops = {
++			.mode = MTD_OPS_AUTO_OOB, .len = mtd->writesize, .datbuf = page,
++			.ooblen = sizeof(oob), .oobbuf = oob,
++		};
++		int r = mtd_read_oob(mtd, (loff_t)blk * mtd->erasesize, &ops);
++		int ts = (oob[6] | oob[7] << 8) & 0x7fff;
++
++		debug("amlkey: blk %lu r=%d oob %02x%02x%02x%02x %02x%02x %02x%02x magic %08x\n",
++		       blk, r, oob[0], oob[1], oob[2], oob[3], oob[4], oob[5], oob[6], oob[7],
++		       *(u32 *)page);
++		if (r < 0 || memcmp(oob, "nkey", 4) || *(u32 *)page != AMLKEY_MAGIC)
++			continue;
++		if (ts > best_ts) {
++			best_ts = ts;
++			best = blk;
++		}
++	}
++	if (best_ts < 0) {
++		printf("amlkey: no valid key copy\n");
++		goto fail;
++	}
++	{
++		size_t rl;
++		int r = mtd_read(mtd, (loff_t)best * mtd->erasesize, AMLKEY_SIZE, &rl, buf);
++
++		if (r < 0 || rl != AMLKEY_SIZE) {
++			printf("amlkey: read blk %lu failed %d\n", best, r);
++			goto fail;
++		}
++	}
++	debug("amlkey: using blk %lu (timestamp %d)\n", best, best_ts);
++	if (dry)
++		goto ok;
++smc:
++	ret = smc1(AMLKEY_SMC_SET_ENCTYPE, 0, 0);
++	debug("amlkey: set enctype 0 -> %lx\n", ret);
++	base = smc1(AMLKEY_SMC_BLOCK_BASE, 0, 0);
++	size = smc1(AMLKEY_SMC_BLOCK_SIZE, 0, 0);
++	if (!base || base == 0xffffffffUL || size < AMLKEY_SIZE) {
++		printf("amlkey: no BL31 storage buffer (base %lx size %lx)\n", base, size);
++		goto fail;
++	}
++	memcpy((void *)base, buf, AMLKEY_SIZE);
++	flush_dcache_range(base, base + AMLKEY_SIZE);
++	ret = smc1(AMLKEY_SMC_NOTIFY_EX, msize ? msize : nsize, 0);
++	debug("amlkey: BL31 buffer %lx (+%lx), notify -> %lx\n", base, size, ret);
++	if (ret) {
++		printf("amlkey: BL31 rejected the key area (%lx)\n", ret);
++		goto fail;
++	}
++	printf("amlkey: key area blk %lu handed to BL31\n", best);
++ok:
++	free(page);
++	free(buf);
++	return CMD_RET_SUCCESS;
++fail:
++	free(page);
++	free(buf);
++	return CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(amlkey, 4, 0, do_amlkey,
++	   "hand the vendor NAND key area to BL31 secure storage (for vendor kernels)",
++	   "[-n|size]     find newest NAND copy and hand it to BL31 (-n: dry run;\n"
++	   "              size: length given to BL31, default 0x7ffc like the vendor)\n"
++	   "amlkey -m addr size  hand a blob from memory instead\n"
++	   "amlkey q name        ask BL31 whether key 'name' exists");

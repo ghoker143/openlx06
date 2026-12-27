@@ -1,0 +1,64 @@
+From: lx06-os
+Subject: [PATCH] ASoC: tas5805m: add the SDOUT capture stream
+
+The TAS5805M can send the DSP output (after EQ/DRC, what drives the power
+stage) out of a GPIO as SDOUT, selected by the DSP configuration. Expose
+it as a capture stream so the host can use it as an echo-cancellation
+reference.
+
+The trigger callback boots the DSP on every START; only do that for the
+playback stream, otherwise starting a capture while playing reloads the
+DSP configuration and interrupts the sound.
+
+Upstream: not submitted
+---
+--- a/sound/soc/codecs/tas5805m.c
++++ b/sound/soc/codecs/tas5805m.c
+@@ -302,6 +302,10 @@
+ 	struct tas5805m_priv *tas5805m =
+ 		snd_soc_component_get_drvdata(component);
+ 
++	/* Only the playback stream feeds the DSP; SDOUT capture rides on the same clocks */
++	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
++		return 0;
++
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+@@ -384,13 +388,16 @@
+ static const struct snd_soc_dapm_route tas5805m_audio_map[] = {
+ 	{ "DAC", NULL, "DAC IN" },
+ 	{ "OUT", NULL, "DAC" },
++	{ "SDOUT", NULL, "DSP OUT" },
+ };
+ 
+ static const struct snd_soc_dapm_widget tas5805m_dapm_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN("DAC IN", "Playback", 0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_DAC_E("DAC", NULL, SND_SOC_NOPM, 0, 0,
+ 		tas5805m_dac_event, SND_SOC_DAPM_PRE_PMD),
+-	SND_SOC_DAPM_OUTPUT("OUT")
++	SND_SOC_DAPM_OUTPUT("OUT"),
++	SND_SOC_DAPM_INPUT("DSP OUT"),
++	SND_SOC_DAPM_AIF_OUT("SDOUT", "Capture", 0, SND_SOC_NOPM, 0, 0),
+ };
+ 
+ static const struct snd_soc_component_driver soc_codec_dev_tas5805m = {
+@@ -434,6 +441,18 @@
+ 		.channels_min	= 2,
+ 		.channels_max	= 2,
+ 		.rates		= SNDRV_PCM_RATE_48000,
++		.formats	= SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	/*
++	 * SDOUT: what the DSP sends to the power stage (after EQ/DRC), when the
++	 * DSP configuration routes it to a GPIO (SDOUT_SEL / GPIOx_SEL). Useful as
++	 * the echo-cancellation reference. Data is only valid while playback runs.
++	 */
++	.capture	= {
++		.stream_name	= "Capture",
++		.channels_min	= 2,
++		.channels_max	= 2,
++		.rates		= SNDRV_PCM_RATE_48000,
+ 		.formats	= SNDRV_PCM_FMTBIT_S32_LE,
+ 	},
+ 	.ops		= &tas5805m_dai_ops,

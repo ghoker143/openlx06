@@ -1,0 +1,127 @@
+From: lx06-os
+Subject: [PATCH] ASoC: meson: card: allow frontends fed by several backends
+
+A frontend capturing through the loopback combiner gets the channels of
+two backends (e.g. 6 microphones + 2 reference slots). With
+dpcm_merged_chan the frontend is limited to the channel range of every
+backend, which leaves no valid count, and each backend would be asked
+for the frontend channel count.
+
+Add two optional properties:
+- "convert-channels" on a backend link: run the backend with that many
+  channels, whatever the frontend uses (be_hw_params_fixup);
+- "amlogic,unmerged-channels" on a frontend link: do not merge the
+  backend channel ranges into the frontend constraints.
+
+Upstream: not submitted
+---
+--- a/sound/soc/meson/meson-card-utils.c
++++ b/sound/soc/meson/meson-card-utils.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
++#include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+ #include "meson-card.h"
+@@ -44,6 +45,7 @@
+ {
+ 	struct meson_card *priv = snd_soc_card_get_drvdata(card);
+ 	struct snd_soc_dai_link *links;
++	unsigned int *ch;
+ 	void **ldata;
+ 
+ 	links = krealloc(priv->card.dai_link,
+@@ -63,6 +65,14 @@
+ 		return -ENOMEM;
+ 
+ 	priv->link_data = ldata;
++
++	ch = krealloc(priv->be_channels,
++		      num_links * sizeof(*priv->be_channels),
++		      GFP_KERNEL | __GFP_ZERO);
++	if (!ch)
++		return -ENOMEM;
++
++	priv->be_channels = ch;
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(meson_card_reallocate_links);
+@@ -129,10 +139,31 @@
+ }
+ EXPORT_SYMBOL_GPL(meson_card_parse_daifmt);
+ 
++/*
++ * "convert-channels" on a backend link: run the backend with this many
++ * channels whatever the frontend asked for. Used when a frontend captures
++ * several backends at once (e.g. through the loopback combiner) and the
++ * frontend channel count is the sum of the backend ones.
++ */
++static int meson_card_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++					 struct snd_pcm_hw_params *params)
++{
++	struct meson_card *priv = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_interval *ch = hw_param_interval(params,
++						    SNDRV_PCM_HW_PARAM_CHANNELS);
++	unsigned int n = priv->be_channels[rtd->dai_link - priv->card.dai_link];
++
++	if (n)
++		ch->min = ch->max = n;
++
++	return 0;
++}
++
+ int meson_card_set_be_link(struct snd_soc_card *card,
+ 			   struct snd_soc_dai_link *link,
+ 			   struct device_node *node)
+ {
++	struct meson_card *priv = snd_soc_card_get_drvdata(card);
+ 	struct snd_soc_dai_link_component *codec;
+ 	struct device *dev = card->dev;
+ 	int ret, num_codecs;
+@@ -159,6 +190,11 @@
+ 		codec++;
+ 	}
+ 
++	if (!of_property_read_u32(node, "convert-channels",
++				  &priv->be_channels[link - card->dai_link])) {
++		link->be_hw_params_fixup = meson_card_be_hw_params_fixup;
++	}
++
+ 	ret = meson_card_set_link_name(card, link, node, "be");
+ 	if (ret)
+ 		dev_err(dev, "error setting %pOFn link name\n", node);
+@@ -177,7 +213,13 @@
+ 
+ 	link->dynamic = 1;
+ 	link->dpcm_merged_format = 1;
+-	link->dpcm_merged_chan = 1;
++	/*
++	 * A frontend fed by several backends at once (backends with
++	 * "convert-channels") must not be limited to the channel range of each
++	 * backend.
++	 */
++	link->dpcm_merged_chan = !of_property_read_bool(node,
++						DT_PREFIX "unmerged-channels");
+ 	link->dpcm_merged_rate = 1;
+ 
+ 	if (is_playback)
+@@ -257,6 +299,7 @@
+ 
+ 	kfree(card->dai_link);
+ 	kfree(priv->link_data);
++	kfree(priv->be_channels);
+ }
+ 
+ int meson_card_probe(struct platform_device *pdev)
+--- a/sound/soc/meson/meson-card.h
++++ b/sound/soc/meson/meson-card.h
+@@ -26,6 +26,7 @@
+ 	const struct meson_card_match_data *match_data;
+ 	struct snd_soc_card card;
+ 	void **link_data;
++	unsigned int *be_channels;
+ };
+ 
+ unsigned int meson_card_parse_daifmt(struct device_node *node,

@@ -1,0 +1,35 @@
+#!/bin/sh
+# lx06-agent (package/lx06-agent), once it is configured: /data/lx06/agent/agent.toml.
+
+DAEMON=/usr/sbin/lx06-agent
+PIDFILE=/run/lx06-agent.pid
+DATA=/data/lx06/agent
+HOME_DIR=/run/lx06/agent	# the same directory: /data is closed to other users
+
+case "$1" in
+start)
+	[ -s $DATA/agent.toml ] || exit 0
+	chown -R lx-agent:lx-agent $DATA
+	chmod 700 $DATA
+	chmod 600 $DATA/agent.toml
+	mkdir -p $HOME_DIR
+	grep -q " $HOME_DIR " /proc/mounts || mount -o bind $DATA $HOME_DIR
+	# for the socket of the web page (lx06-admin); what is made in there belongs to its group
+	if grep -q "^lx-admin:" /etc/group; then
+		mkdir -p /run/lx06-admin
+		chown lx-agent:lx-admin /run/lx06-admin
+		chmod 2750 /run/lx06-admin
+	fi
+	LX06_AGENT_HOME=$HOME_DIR start-stop-daemon -S -q -b -m -p $PIDFILE -c lx-agent -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "agent: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

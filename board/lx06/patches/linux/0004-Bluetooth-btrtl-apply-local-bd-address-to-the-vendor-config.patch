@@ -1,0 +1,100 @@
+From: lx06-os
+Subject: [PATCH] Bluetooth: btrtl: apply local-bd-address to the vendor config
+
+Realtek controllers have no HCI command to change the public address;
+Realtek's own tools (rtk_hciattach, the Android HAL) patch it into the
+vendor config blob (entry 0x0044) before downloading it. Do the same with
+the standard "local-bd-address" property of the controller's firmware
+node, so boards that provide one (bootloader or platform code) get their
+assigned address instead of the chip default 00:e0:4c:xx:xx:xx.
+
+Upstream: not submitted
+---
+--- a/drivers/bluetooth/btrtl.c	2026-11-30 11:56:47.000000000 +0000
++++ b/drivers/bluetooth/btrtl.c	2026-12-18 03:04:44.618006478 +0000
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/firmware.h>
++#include <linux/property.h>
+ #include <linux/unaligned.h>
+ #include <linux/usb.h>
+ 
+@@ -904,6 +905,69 @@
+ 	return ret;
+ }
+ 
++/* Vendor config entry holding the public BD address (Realtek rtk_hciattach and Android HAL use the same). */
++#define RTL_CONFIG_BDADDR_OFFSET	0x0044
++
++/*
++ * Realtek controllers have no command to change the public address; vendor tools patch it into the config
++ * blob before it is downloaded. Do the same with the standard "local-bd-address" property of the controller's
++ * firmware node (filled in by the boot firmware; all-zero or absent means keep the chip default).
++ */
++static void btrtl_apply_bdaddr(struct hci_dev *hdev,
++			       struct btrtl_device_info *btrtl_dev)
++{
++	struct rtl_vendor_config_entry *entry;
++	struct rtl_vendor_config *config;
++	struct device *dev = hdev->dev.parent;
++	int i, total_len, new_len;
++	bdaddr_t ba;
++	u8 *buf;
++
++	if (!dev || btrtl_dev->cfg_len < (int)sizeof(*config) ||
++	    device_property_read_u8_array(dev, "local-bd-address", ba.b,
++					  sizeof(ba.b)) ||
++	    !bacmp(&ba, BDADDR_ANY))
++		return;
++
++	config = (struct rtl_vendor_config *)btrtl_dev->cfg_data;
++	total_len = le16_to_cpu(config->total_len);
++	if (le32_to_cpu(config->signature) != RTL_CONFIG_MAGIC ||
++	    total_len > btrtl_dev->cfg_len - (int)sizeof(*config)) {
++		rtl_dev_warn(hdev, "invalid config, keeping the default BD address");
++		return;
++	}
++
++	for (i = 0; i + (int)sizeof(*entry) <= total_len; ) {
++		entry = (void *)config->entry + i;
++		if (i + (int)sizeof(*entry) + entry->len > total_len)
++			break;
++		if (le16_to_cpu(entry->offset) == RTL_CONFIG_BDADDR_OFFSET &&
++		    entry->len == sizeof(ba.b)) {
++			memcpy(entry->data, ba.b, sizeof(ba.b));
++			goto done;
++		}
++		i += sizeof(*entry) + entry->len;
++	}
++
++	/* not in the blob yet: append an entry (after the declared entries, dropping any trailing bytes) */
++	new_len = sizeof(*config) + total_len + sizeof(*entry) + sizeof(ba.b);
++	buf = kvzalloc(new_len, GFP_KERNEL);
++	if (!buf)
++		return;
++	memcpy(buf, btrtl_dev->cfg_data, sizeof(*config) + total_len);
++	config = (struct rtl_vendor_config *)buf;
++	entry = (void *)config->entry + total_len;
++	entry->offset = cpu_to_le16(RTL_CONFIG_BDADDR_OFFSET);
++	entry->len = sizeof(ba.b);
++	memcpy(entry->data, ba.b, sizeof(ba.b));
++	config->total_len = cpu_to_le16(total_len + sizeof(*entry) + sizeof(ba.b));
++	kvfree(btrtl_dev->cfg_data);
++	btrtl_dev->cfg_data = buf;
++	btrtl_dev->cfg_len = new_len;
++done:
++	rtl_dev_info(hdev, "BD address %pMR from local-bd-address", &ba);
++}
++
+ static int btrtl_setup_rtl8723a(struct hci_dev *hdev,
+ 				struct btrtl_device_info *btrtl_dev)
+ {
+@@ -1234,6 +1298,7 @@
+ 				ret = -EINVAL;
+ 			goto err_free;
+ 		}
++		btrtl_apply_bdaddr(hdev, btrtl_dev);
+ 	}
+ 
+ 	/* The following chips supports the Microsoft vendor extension,

@@ -1,0 +1,26 @@
+config BR2_PACKAGE_LX06_ASSISTANT
+	bool "lx06-assistant"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_ALSA_LIB_PCM
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_OPUS
+	select BR2_PACKAGE_SPEEXDSP
+	select BR2_PACKAGE_MPG123
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_CA_CERTIFICATES
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_LIBCURL_FORCE_TLS
+	help
+	  Voice assistant on top of lx06-audiod (the stock mico_aivs_lab
+	  role. The speech backend is chosen in
+	  /etc/lx06/assistant.conf:
+	    aivs     Xiaomi's speech cloud: full dialog, or
+	             recognition only when a local agent answers
+	    wyoming  any Wyoming ASR/TTS server, such as those for
+	             Home Assistant
+	  Answers are played on the speaker; hooks in
+	  /etc/lx06-assistant react to states, text and directives.
+
+comment "lx06-assistant needs a toolchain w/ threads"
+	depends on !BR2_TOOLCHAIN_HAS_THREADS

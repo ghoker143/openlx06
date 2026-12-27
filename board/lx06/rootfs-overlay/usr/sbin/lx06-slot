@@ -1,0 +1,31 @@
+#!/bin/sh
+# Show or change the A/B boot slot (U-Boot env, see board/lx06/uboot/lx06.env).
+#   lx06-slot        current slot, boot state and the firmware (FIP) copy BL2 chose, 0 unless that one failed
+#   lx06-slot A      boot slot A by default from the next boot on
+#   lx06-slot B      boot slot B by default from the next boot on
+#   lx06-slot rescue stop in the rescue mode of U-Boot once (tools/lx06-rescue)
+# Takes effect at the next reboot. The env holds only the A/B variables U-Boot accepts (ENV_WRITEABLE_LIST).
+set -e
+cur=$(sed -n 's/.*rauc\.slot=\([AB]\).*/\1/p' /proc/cmdline)
+case "$1" in
+"")
+	echo "running: slot ${cur:-?}"
+	fw_printenv BOOT_ORDER BOOT_A_LEFT BOOT_B_LEFT 2>/dev/null || true
+	fip=$(devmem 0xff6345cc 32 2>/dev/null) || fip=
+	case $fip in 0x4C5847*) echo "firmware copy: $((0x${fip#0x4C5847}))" ;; esac
+	;;
+A|B)
+	[ "$1" = A ] && other=B || other=A
+	t=$(mktemp)
+	printf 'BOOT_ORDER %s %s\nBOOT_%s_LEFT 3\n' "$1" "$other" "$1" > "$t"
+	fw_setenv -s "$t" && rm -f "$t"
+	echo "slot $1 is the default from the next boot on"
+	;;
+rescue)
+	fw_setenv BOOT_RESCUE 1
+	echo "the next boot stops in the rescue mode"
+	;;
+*)
+	echo "usage: lx06-slot [A|B|rescue]" >&2; exit 2
+	;;
+esac

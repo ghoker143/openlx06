@@ -1,0 +1,17 @@
+config BR2_PACKAGE_LX06_AUDIOD
+	bool "lx06-audiod"
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_ALSA_LIB_PCM
+	select BR2_PACKAGE_SPEEXDSP
+	help
+	  Replacement for the stock mipns-xiaomi audio front end
+	  lx06-audiod captures the 6-mic array,
+	  runs echo cancellation, direction finding, beamforming, noise
+	  suppression and AGC, detects the "小爱同学" wake word with a
+	  Rice-compatible engine, and serves events and utterance audio
+	  on unix sockets in /run/lx06-audiod. lx06-wakeword runs the
+	  wake-word engine alone on a stream. The wake-word models and
+	  the DNN VAD weights are not redistributable:
+	  tools/extract-wakeup.py puts them in vendor/wakeup/ and
+	  vendor/dnnvad/, and they are installed to /usr/share/lx06/
+	  when present.

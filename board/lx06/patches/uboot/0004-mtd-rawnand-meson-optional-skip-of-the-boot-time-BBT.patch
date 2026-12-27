@@ -1,0 +1,51 @@
+From d2b8420e0698562a6eda3be81a12a3d08fd3d6fe Mon Sep 17 00:00:00 2001
+From: ghoker143 <ghoker51@protonmail.com>
+Date: Thu, 17 Dec 2026 12:01:44 +0000
+Subject: [PATCH] mtd: rawnand: meson: optional skip of the boot-time BBT
+ scan
+
+Without an on-flash BBT the first access reads the bad block marker of
+every block (1024 on a 1Gbit chip). With NAND_MESON_SKIP_BBTSCAN, blocks
+are checked when they are used instead.
+
+Upstream: not submitted
+---
+ drivers/mtd/nand/raw/Kconfig      | 8 ++++++++
+ drivers/mtd/nand/raw/meson_nand.c | 2 ++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/drivers/mtd/nand/raw/Kconfig b/drivers/mtd/nand/raw/Kconfig
+index 6084b614..f0577ada 100644
+--- a/drivers/mtd/nand/raw/Kconfig
++++ b/drivers/mtd/nand/raw/Kconfig
+@@ -520,6 +520,14 @@ config NAND_MESON
+ 	  This enables Nand driver support for Meson raw NAND flash
+ 	  controller.
+ 
++config NAND_MESON_SKIP_BBTSCAN
++	bool "Skip the automatic BBT scan with Meson NAND"
++	depends on NAND_MESON
++	help
++	  Do not read the bad block marker of every block on first access
++	  (there is no on-flash BBT); check each block when it is used
++	  instead. Saves a full-chip OOB scan at boot on large chips.
++
+ config NAND_MXC
+ 	bool "MXC NAND support"
+ 	depends on CPU_ARM926EJS || CPU_ARM1136 || MX5
+diff --git a/drivers/mtd/nand/raw/meson_nand.c b/drivers/mtd/nand/raw/meson_nand.c
+index f0e0c17a..337990bb 100644
+--- a/drivers/mtd/nand/raw/meson_nand.c
++++ b/drivers/mtd/nand/raw/meson_nand.c
+@@ -1122,6 +1122,8 @@ static int meson_nfc_nand_chip_init(struct udevice *dev, struct meson_nfc *nfc,
+ 	nand->read_buf = meson_nfc_read_buf;
+ 	nand->write_buf = meson_nfc_write_buf;
+ 	nand->options |= NAND_NO_SUBPAGE_WRITE;
++	if (IS_ENABLED(CONFIG_NAND_MESON_SKIP_BBTSCAN))
++		nand->options |= NAND_SKIP_BBTSCAN;
+ 
+ 	nand->ecc.mode = NAND_ECC_HW;
+ 	nand->ecc.hwctl = NULL;
+-- 
+2.56.1
+

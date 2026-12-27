@@ -1,0 +1,21 @@
+#!/bin/sh
+# lx06-dlna (package/lx06-dlna): the speaker as a DLNA renderer.
+
+DAEMON=/usr/sbin/lx06-dlna
+PIDFILE=/run/lx06-dlna.pid
+
+case "$1" in
+start)
+	start-stop-daemon -S -q -b -m -p $PIDFILE -c lx-agent -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "dlna: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

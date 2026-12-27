@@ -1,0 +1,38 @@
+#!/bin/sh
+# Audio routing for the LX06 sound card (DT "sound" node), mixer state kept in /data:
+#   hw:0,0 playback : FRDDR_A -> TDMOUT_C -> TDM-C -> TAS5805M (speaker)
+#   hw:0,1 capture  : 8 channels S32_LE 48k, mic 0-5 (PDM) + 2 x reference -> LB_A -> TODDR_A (same frame)
+#   hw:0,2 capture  : reference only, 2 channels -> TODDR_B (cannot run together with hw:0,1)
+#   hw:0,3 capture  : aux-in jack, 2 channels: external ADC on TDM-B lane 1 -> TDMIN_B -> TODDR_C
+#   reference = TAS5805M SDOUT (DSP output, mono in both slots) on TDM-C lane 1 -> TDMIN_LB
+#   For microphones only (6 channels) set 'TODDR_A SRC SEL' to 4.
+# SPK Master Playback Volume: 0..158, 110 = 0dB (TAS5805M digital volume); first boot default -20dB.
+
+STATE=/data/asound.state
+route() {
+	A="amixer -q -c0 cset"
+	$A name='FRDDR_A SINK SEL' 2		# OUT 2 -> TDMOUT_C IN 0
+	$A name='TDMOUT_C SRC SEL' 0
+	$A name='TODDR_A SRC SEL' 7		# LB_A
+	$A name='LB_A SRC SEL' 4		# datain: PDM
+	$A name='TDMIN_LB SRC SEL' 5		# TDM-C input pad (amp SDOUT)
+	$A name='TODDR_B SRC SEL' 6		# TDMIN_LB
+	$A name='TDMIN_B SRC SEL' 1		# TDM-B pad
+	$A name='TODDR_C SRC SEL' 1		# TDMIN_B
+}
+
+case "$1" in
+start)
+	[ -e /dev/snd/controlC0 ] || { echo "audio: no sound card"; exit 0; }
+	if [ -f $STATE ]; then
+		alsactl -f $STATE restore 0 2>/dev/null
+	else
+		amixer -q -c0 cset name='SPK Master Playback Volume' 90,90
+	fi
+	route
+	echo "audio: routing set"
+	;;
+stop)
+	[ -e /dev/snd/controlC0 ] && alsactl -f $STATE store 0 2>/dev/null
+	;;
+esac

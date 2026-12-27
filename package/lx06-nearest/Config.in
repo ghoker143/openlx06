@@ -1,0 +1,8 @@
+config BR2_PACKAGE_LX06_NEAREST
+	bool "lx06-nearest"
+	depends on BR2_PACKAGE_LX06_AUDIOD
+	select BR2_PACKAGE_ENET
+	help
+	  When several Xiaomi speakers hear the wake word, only the one
+	  closest to the talker answers. Talks to the stock speakers'
+	  own protocol on the LAN.

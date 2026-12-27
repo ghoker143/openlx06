@@ -1,0 +1,31 @@
+#!/bin/sh
+# Clock from NTP (busybox ntpd, board/lx06/busybox.fragment). There is no battery-backed RTC, so after every boot the
+# time is wrong until this syncs; TLS certificate checks (lx06-assistant) depend on it.
+# ntpd that finds no DNS server at its start waits longer after every try. At boot the DHCP client starts it instead,
+# as soon as there is an address (/usr/share/udhcpc/default.script.d/ntp).
+# Servers: NTP_SERVERS in /etc/default/ntp or /data/etc/default/ntp.
+NTP_SERVERS="ntp.aliyun.com cn.pool.ntp.org pool.ntp.org"
+# shellcheck source=/dev/null
+[ -r /etc/default/ntp ] && . /etc/default/ntp
+# shellcheck source=/dev/null
+[ -r /data/etc/default/ntp ] && . /data/etc/default/ntp
+PIDFILE=/var/run/ntpd.pid
+
+case "$1" in
+start)
+	ip route show default | grep -q . || { echo "ntp: waiting for the network"; exit 0; }
+	args=
+	for s in $NTP_SERVERS; do args="$args -p $s"; done
+	# shellcheck disable=SC2086 # we need the word splitting
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/ntpd -- -n $args
+	echo "ntp: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+esac

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Minimal supervisor for the lx06 daemons (busybox init cannot respawn a daemon from an init script).
+# usage: lx06-supervise DAEMON [ARGS...]
+# Restarts DAEMON 2 s after it exits; SIGTERM/SIGINT stops the child and exits (used by the init scripts).
+child=
+quit=0
+trap 'quit=1; [ -n "$child" ] && kill "$child" 2>/dev/null' TERM INT
+while :; do
+	"$@" &
+	child=$!
+	wait "$child"
+	rc=$?
+	child=
+	[ "$quit" = 1 ] && break
+	echo "lx06-supervise: $1 exited ($rc), restarting" >&2
+	logger -t lx06-supervise "restarting $1 after exit $rc" 2>/dev/null
+	sleep 2 &
+	wait $!
+	[ "$quit" = 1 ] && break
+done
+exit 0

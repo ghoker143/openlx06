@@ -1,0 +1,29 @@
+#!/bin/sh
+# lx06-admin (package/lx06-admin): the web page, once it is configured: /data/lx06/admin/admin.toml.
+
+DAEMON=/usr/sbin/lx06-admin
+PIDFILE=/run/lx06-admin.pid
+DATA=/data/lx06/admin
+HOME_DIR=/run/lx06/admin	# the same directory: /data is closed to other users
+
+case "$1" in
+start)
+	[ -s $DATA/admin.toml ] || exit 0
+	chown -R lx-admin:lx-admin $DATA
+	chmod 700 $DATA
+	chmod 600 $DATA/admin.toml
+	mkdir -p $HOME_DIR
+	grep -q " $HOME_DIR " /proc/mounts || mount -o bind $DATA $HOME_DIR
+	LX06_ADMIN_HOME=$HOME_DIR start-stop-daemon -S -q -b -m -p $PIDFILE -c lx-admin -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "admin: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

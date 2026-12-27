@@ -1,0 +1,8 @@
+/output/
+/dl/
+__pycache__/
+/vendor/
+/local/
+/package/lx06-agent/target/
+/package/lx06-dlna/target/
+/package/lx06-admin/target/

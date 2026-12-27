@@ -1,0 +1,73 @@
+From: ghoker143 <ghoker51@protonmail.com>
+Date: Sun, 20 Dec 2026 03:20:00 +0000
+Subject: [PATCH] fastboot: leave on USB cable removal; AXG VBUS detect on s400
+
+On a board without a console, fastboot can only be left from the host.
+Check g_dnl_board_usb_cable_connected() in the USB loop as well, so that
+unplugging the cable ends the command (the weak default returns
+-EOPNOTSUPP, which counts as connected, so
+other boards are unaffected). The s400 board code (also used for the
+Xiaomi LX06) implements it with the USB2 PHY1 session-valid bit, which
+follows VBUS from the host.
+
+serial# (USB iSerial) comes from the SoC serial when unset.
+
+Upstream: not submitted
+---
+--- a/board/amlogic/s400/s400.c	2026-12-20 03:20:10.591059885 +0000
++++ b/board/amlogic/s400/s400.c	2026-12-20 03:48:35.290443746 +0000
+@@ -12,10 +12,40 @@
+ #include <asm/arch/sm.h>
+ #include <asm/arch/eth.h>
+ #include <asm/arch/mem.h>
++#include <env.h>
++#include <g_dnl.h>
++#include <linux/bitops.h>
++#include <hexdump.h>
+ 
+ int misc_init_r(void)
+ {
+ 	meson_generate_serial_ethaddr();
+ 
++	/* USB iSerial (fastboot devices): the SoC's unique serial, as the vendor U-Boot did */
++	if (IS_ENABLED(CONFIG_USB_GADGET) && !env_get("serial#")) {
++		u8 sn[SM_SERIAL_SIZE];
++		char str[2 * SM_SERIAL_SIZE + 1];
++
++		if (meson_sm_get_serial(sn, sizeof(sn)) == 0) {
++			bin2hex(str, sn, sizeof(sn));
++			str[sizeof(str) - 1] = '\0';
++			env_set("serial#", str);
++		}
++	}
++
+ 	return 0;
+ }
++
++#if CONFIG_IS_ENABLED(USB_GADGET)
++/*
++ * USB2 PHY1 (OTG port) U2P_R2 DEVICE_SESSION_VALID follows VBUS from the host. On boards where
++ * the port does not power the SoC (Xiaomi LX06) this tells whether a host cable is plugged in.
++ */
++#define AXG_USB2_PHY1_U2P_R2		0xffe09028
++#define U2P_R2_DEVICE_SESSION_VALID	BIT(24)
++
++int g_dnl_board_usb_cable_connected(void)
++{
++	return !!(readl(AXG_USB2_PHY1_U2P_R2) & U2P_R2_DEVICE_SESSION_VALID);
++}
++#endif
+--- a/cmd/fastboot.c	2026-12-20 03:20:10.590798649 +0000
++++ b/cmd/fastboot.c	2026-12-20 03:20:10.600941160 +0000
+@@ -103,6 +103,11 @@
+ 	while (1) {
+ 		if (g_dnl_detach())
+ 			break;
++		/* boards without a console: unplugging the cable leaves fastboot */
++		if (!g_dnl_board_usb_cable_connected()) {
++			puts("\rUSB cable removed.\n");
++			break;
++		}
+ 		if (IS_ENABLED(CONFIG_CMD_FASTBOOT_ABORT_KEYED)) {
+ 			if (tstc()) {
+ 				getchar();

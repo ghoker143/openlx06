@@ -1,0 +1,7 @@
+config BR2_PACKAGE_LX06_SPL
+	bool "lx06-spl"
+	depends on BR2_aarch64
+	help
+	  BL2: a U-Boot SPL that sets up the DDR3 and starts the
+	  firmware package in the tpl partition, or in DRAM after a USB
+	  boot. Installs images/lx06-spl.bin.

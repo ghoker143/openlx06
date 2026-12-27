@@ -1,0 +1,135 @@
+From: lx06-os
+Subject: [PATCH] mtd: rawnand: meson: survive a late ready interrupt without R/B pin
+
+Without a wired R/B pin the driver puts the chip into status mode and waits
+for an interrupt, for 1 ms after a page read command. On timeout it left
+the chip in status mode, and the callers ignored the error: the status byte
+(0xe0) was then read as the content of the whole page.
+
+The interrupt is easily late: gpio-ir-tx keeps interrupts off while it sends,
+some hundred ms. When it runs on the CPU that handles the NAND interrupt,
+all reads meanwhile fail, retries included. On an A113X board one such
+failure made UBIFS switch to read-only; 24 IR pulses of 300 ms while reading
+40 MiB gave 316 ECC failures, none without them.
+
+Wait longer, and when no interrupt came ask the chip itself. Wait for the
+late interrupt, so that it does not end the next wait too early. Return
+errors to the caller. Release the DMA buffers of a page write before waiting
+for the chip: reading its status uses the DMA as well.
+
+Upstream: not submitted
+---
+--- a/drivers/mtd/nand/raw/meson_nand.c
++++ b/drivers/mtd/nand/raw/meson_nand.c
+@@ -454,6 +454,7 @@
+ {
+ 	struct meson_nfc *nfc = nand_get_controller_data(nand);
+ 	u32 cmd, cfg;
++	int ret;
+ 
+ 	meson_nfc_cmd_idle(nfc, nfc->timing.twb);
+ 	meson_nfc_drain_cmd(nfc);
+@@ -470,12 +471,28 @@
+ 	cmd = NFC_CMD_RB | NFC_CMD_RB_INT_NO_PIN | nfc->timing.tbers_max;
+ 	writel(cmd, nfc->reg_base + NFC_REG_CMD);
+ 
++	/*
++	 * tR and tPROG are far shorter than a stall of the CPU that handles
++	 * the interrupt: a late interrupt does not mean a busy chip.
++	 */
+ 	if (!wait_for_completion_timeout(&nfc->completion,
+-					 msecs_to_jiffies(timeout_ms)))
+-		return -ETIMEDOUT;
++					 msecs_to_jiffies(timeout_ms + 100))) {
++		/* ask the chip itself, this also leaves the status mode */
++		ret = nand_soft_waitrdy(nand, timeout_ms);
++
++		/* the late interrupt must not end the next wait */
++		if (!wait_for_completion_timeout(&nfc->completion, HZ)) {
++			cfg = readl(nfc->reg_base + NFC_REG_CFG);
++			cfg &= ~NFC_RB_IRQ_EN;
++			writel(cfg, nfc->reg_base + NFC_REG_CFG);
++		}
++		dev_warn_ratelimited(nfc->dev, "no ready interrupt, chip %s\n",
++				     ret ? "is busy" : "is ready");
++		return ret;
++	}
+ 
+ 	if (need_cmd_read0)
+-		nand_exit_status_op(nand);
++		return nand_exit_status_op(nand);
+ 
+ 	return 0;
+ }
+@@ -483,7 +500,6 @@
+ static int meson_nfc_wait_rb_pin(struct meson_nfc *nfc, int timeout_ms)
+ {
+ 	u32 cmd, cfg;
+-	int ret = 0;
+ 
+ 	meson_nfc_cmd_idle(nfc, nfc->timing.twb);
+ 	meson_nfc_drain_cmd(nfc);
+@@ -500,12 +516,11 @@
+ 		| nfc->param.chip_select | nfc->timing.tbers_max;
+ 	writel(cmd, nfc->reg_base + NFC_REG_CMD);
+ 
+-	ret = wait_for_completion_timeout(&nfc->completion,
+-					  msecs_to_jiffies(timeout_ms));
+-	if (ret == 0)
+-		ret = -1;
++	if (!wait_for_completion_timeout(&nfc->completion,
++					 msecs_to_jiffies(timeout_ms + 100)))
++		return -ETIMEDOUT;
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int meson_nfc_queue_rb(struct nand_chip *nand, int timeout_ms,
+@@ -734,11 +749,12 @@
+ 	if (in) {
+ 		nfc->cmdfifo.rw.cmd1 = cs | NFC_CMD_CLE | NAND_CMD_READSTART;
+ 		writel(nfc->cmdfifo.rw.cmd1, nfc->reg_base + NFC_REG_CMD);
+-		meson_nfc_queue_rb(nand, PSEC_TO_MSEC(sdr->tR_max), true);
+-	} else {
+-		meson_nfc_cmd_idle(nfc, nfc->timing.tadl);
++		return meson_nfc_queue_rb(nand, PSEC_TO_MSEC(sdr->tR_max),
++					  true);
+ 	}
+ 
++	meson_nfc_cmd_idle(nfc, nfc->timing.tadl);
++
+ 	return 0;
+ }
+ 
+@@ -773,11 +789,14 @@
+ 
+ 	cmd = nfc->param.chip_select | NFC_CMD_CLE | NAND_CMD_PAGEPROG;
+ 	writel(cmd, nfc->reg_base + NFC_REG_CMD);
+-	meson_nfc_queue_rb(nand, PSEC_TO_MSEC(sdr->tPROG_max), false);
+ 
++	/* waiting for the chip may need the DMA to read its status */
++	ret = meson_nfc_wait_dma_finish(nfc);
+ 	meson_nfc_dma_buffer_release(nand, data_len, info_len, DMA_TO_DEVICE);
++	if (ret)
++		return ret;
+ 
+-	return ret;
++	return meson_nfc_queue_rb(nand, PSEC_TO_MSEC(sdr->tPROG_max), false);
+ }
+ 
+ static int meson_nfc_write_page_raw(struct nand_chip *nand, const u8 *buf,
+@@ -1082,8 +1101,11 @@
+ 			break;
+ 
+ 		case NAND_OP_WAITRDY_INSTR:
+-			meson_nfc_queue_rb(nand, instr->ctx.waitrdy.timeout_ms,
+-					   true);
++			err = meson_nfc_queue_rb(nand,
++						 instr->ctx.waitrdy.timeout_ms,
++						 true);
++			if (err)
++				return err;
+ 			if (instr->delay_ns)
+ 				meson_nfc_cmd_idle(nfc, delay_idle);
+ 			break;

@@ -1,0 +1,24 @@
+#!/bin/sh
+# lx06-assistant: dialog on top of lx06-audiod (package/lx06-assistant), configured in /etc/lx06/assistant.conf.
+# A copy in /data/lx06/assistant.conf (credentials, server addresses) takes precedence over the image default.
+
+DAEMON=/usr/sbin/lx06-assistant
+PIDFILE=/run/lx06-assistant.pid
+CONF=/etc/lx06/assistant.conf
+[ -f /data/lx06/assistant.conf ] && CONF=/data/lx06/assistant.conf
+
+case "$1" in
+start)
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L -c $CONF
+	echo "assistant: started ($CONF)"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

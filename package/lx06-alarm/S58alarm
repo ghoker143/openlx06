@@ -1,0 +1,22 @@
+#!/bin/sh
+# lx06-alarm: alarms and timers (package/lx06-alarm); alarms persist in /data/lx06/alarms.json.
+
+DAEMON=/usr/sbin/lx06-alarm
+PIDFILE=/run/lx06-alarm.pid
+
+case "$1" in
+start)
+	mkdir -p /data/lx06
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L
+	echo "alarm: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

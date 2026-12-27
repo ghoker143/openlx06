@@ -1,0 +1,22 @@
+From: lx06-os
+Subject: [PATCH] cpufreq: scpi: select PM_OPP
+
+scpi-cpufreq builds its frequency table with the OPP library
+(scpi_ops->add_opps_to_device() -> dev_pm_opp_add(), dev_pm_opp_init_cpufreq_table())
+but does not select PM_OPP. With a config where nothing else selects it,
+the OPP calls are stubs returning -EOPNOTSUPP and every CPU fails with
+"failed to add opp 100000000Hz 860mV", then "registering cpufreq failed,
+err: -19". Select PM_OPP like the other OPP-based ARM cpufreq drivers.
+
+Upstream: not submitted
+---
+--- a/drivers/cpufreq/Kconfig.arm	2026-12-17 16:29:31.179990137 +0000
++++ b/drivers/cpufreq/Kconfig.arm	2026-12-17 16:29:31.188705552 +0000
+@@ -56,6 +56,7 @@
+ config ARM_SCPI_CPUFREQ
+ 	tristate "SCPI based CPUfreq driver"
+ 	depends on ARM_SCPI_PROTOCOL && COMMON_CLK_SCPI
++	select PM_OPP
+ 	help
+ 	  This adds the CPUfreq driver support for ARM platforms using SCPI
+ 	  protocol for CPU power management.

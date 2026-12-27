@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/* U-Boot-only additions to meson-axg-xiaomi-lx06.dts (picked up automatically by name). */
+
+&uart_AO {
+	/* off in Linux */
+	status = "okay";
+	/*
+	 * BL2 already muxes UART_AO_A. Without this, the console probes before relocation try to
+	 * resolve the AO pinctrl (not bound that early): "pinctrl_select_state_full ... err=-19".
+	 */
+	/delete-property/ pinctrl-0;
+	/delete-property/ pinctrl-names;
+};
+
+/* Linux only */
+/delete-node/ &ramoops;
+
+/* Rescue mode (lx06.env rescue_check): fastboot on the micro-USB port. The glue driver expects both controllers. */
+&dwc3 {
+	status = "okay";
+};
+
+/ {
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	aliases {
+		/* `i2c dev 0` in lx06.env rescue_led_on: the LED controller's bus */
+		i2c0 = &i2c_AO;
+	};
+};

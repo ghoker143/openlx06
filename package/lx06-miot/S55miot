@@ -1,0 +1,57 @@
+#!/bin/sh
+# lx06-miot: Xiaomi device-cloud session and gateway bus (package/lx06-miot), configured in /etc/lx06/miot.conf.
+# A copy in /data/lx06/miot.conf takes precedence. Needs /data/lx06/ot.id (did, key; private).
+
+DAEMON=/usr/sbin/lx06-miot
+PIDFILE=/run/lx06-miot.pid
+CONF=/etc/lx06/miot.conf
+[ -f /data/lx06/miot.conf ] && CONF=/data/lx06/miot.conf
+
+# A blank /data (factory reset, lost data partition) has no ot.id, and without miot neither cloud nor the
+# long-press-play OOBE works. did and key live permanently in the factory key area (unifykey didkey =
+# "<12 chars>|<did>|<key>"); the LAN token is new random, as after a stock factory reset, and reaches the
+# cloud with the next bind. blegw and ir (S56, S57) start once this file exists.
+ensure_identity() {
+	[ -s /data/lx06/ot.id ] && return 0
+	k=/sys/devices/platform/secure-storage/keys/didkey
+	[ -r $k ] || return 1
+	IFS='|' read -r _ did key < $k || [ -n "$key" ] || return 1
+	case "$did" in ''|*[!0-9]*) return 1 ;; esac
+	[ ${#key} = 16 ] || return 1
+	token=$(head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"')
+	[ ${#token} = 32 ] || return 1
+	mkdir -p /data/lx06 && (umask 077
+		printf 'did = %s\nkey = %s\nmodel = xiaomi.wifispeaker.lx06\ntoken = %s\n' "$did" "$key" "$token" > /data/lx06/ot.id.new) &&
+		mv /data/lx06/ot.id.new /data/lx06/ot.id && echo "miot: identity restored from unifykey (did $did, new LAN token)"
+}
+
+# The aivs identity (speech cloud, mina registration) is the factory SN (unifykey deviceid) as sn and
+# device_id plus the did; bind_id follows the mina registration (assistant reads mina.id), app_id is the
+# firmware constant from aivs.app_id in the assistant config.
+ensure_aivs() {
+	[ -s /data/lx06/aivs.id ] && return 0
+	read -r sn < /sys/devices/platform/secure-storage/keys/deviceid || [ -n "$sn" ] || return 1
+	case "$sn" in ''|*[!!-~]*|*=*) return 1 ;; esac
+	did=$(sed -n 's/^did *= *//p' /data/lx06/ot.id)
+	case "$did" in ''|*[!0-9]*) return 1 ;; esac
+	(umask 077; printf 'device_id = %s\nsn = %s\nmiot_did = %s\n' "$sn" "$sn" "$did" > /data/lx06/aivs.id.new) &&
+		mv /data/lx06/aivs.id.new /data/lx06/aivs.id && echo "miot: aivs identity restored from unifykey"
+}
+
+case "$1" in
+start)
+	ensure_identity && ensure_aivs
+	[ -r /data/lx06/ot.id ] || { echo "miot: no /data/lx06/ot.id, not started"; exit 0; }
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -L -c $CONF
+	echo "miot: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac

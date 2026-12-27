@@ -1,0 +1,143 @@
+From 66ca84a78443b3e295a843c9cd6a78db72d5bc8f Mon Sep 17 00:00:00 2001
+From: Simon Meng <ghoker51@protonmail.com>
+Date: Thu, 17 Dec 2026 13:11:15 +0000
+Subject: [PATCH] arm: meson: enable caches before relocation on AXG
+
+On Meson AXG, probing the serial port before relocation involves
+looking up its baud clock in the flat device tree. Parsing the three
+clock specifiers on a Xiaomi LX06 takes three linear phandle searches
+and visits 920 nodes in a tree of 333 nodes. These walks are expensive
+when DRAM is uncached.
+
+Enable the caches before driver model initialization. Allocate the
+temporary translation tables from the early malloc arena, increasing
+its AXG default from 8 to 40 KiB. This keeps the arena clear of the
+24 KiB reserved for the final tables on a 512 MiB JetHub J100 where
+the initial stack starts at the top of RAM. Allow for alignment and
+existing users, and skip early cache setup if space is tight. Rebuild
+the tables at the reserved address after relocation.
+
+Keep the existing cache setup for VA-only cache maintenance, since
+arm_reserve_mmu() changes the table address before the early cache
+would be flushed.
+
+On the LX06, a downstream prototype that used a different location
+for the temporary tables reduced the reported board_init_f interval
+from 880 ms to 33 ms and dm_f from 118 ms to 3 ms.
+
+Upstream: not submitted
+---
+ arch/arm/mach-meson/Kconfig        | 15 ++++++++++
+ arch/arm/mach-meson/Makefile       |  1 +
+ arch/arm/mach-meson/board-common.c |  2 +-
+ arch/arm/mach-meson/cache.c        | 46 ++++++++++++++++++++++++++++++
+ 4 files changed, 63 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/mach-meson/cache.c
+
+diff --git a/arch/arm/mach-meson/Kconfig b/arch/arm/mach-meson/Kconfig
+index c687ef82..4229ec3d 100644
+--- a/arch/arm/mach-meson/Kconfig
++++ b/arch/arm/mach-meson/Kconfig
+@@ -72,7 +72,22 @@ endchoice
+ config SYS_SOC
+ 	default "meson"
+ 
++config MESON_EARLY_CACHE
++	bool "Enable caches before relocation"
++	depends on MESON_AXG && SYS_MALLOC_F && !SYS_DCACHE_OFF
++	# arm_reserve_mmu() changes tlb_addr before the early cache flush.
++	depends on !CMO_BY_VA_ONLY
++	select ARCH_CPU_INIT
++	default y
++	help
++	  Speed up driver probing and flat device tree lookups by enabling
++	  caches before relocation. Allocate temporary translation tables
++	  from the early malloc pool until the final tables are available.
++
+ config SYS_MALLOC_F_LEN
++	# Leave the low 24 KiB of the last 64 KiB for the final AXG tables
++	# when the initial stack starts at the top of RAM (512 MiB J100).
++	default 0xa000 if MESON_EARLY_CACHE
+ 	default 0x2000
+ 
+ config SYS_VENDOR
+diff --git a/arch/arm/mach-meson/Makefile b/arch/arm/mach-meson/Makefile
+index 08a24d4b..101b6865 100644
+--- a/arch/arm/mach-meson/Makefile
++++ b/arch/arm/mach-meson/Makefile
+@@ -3,6 +3,7 @@
+ # Copyright (c) 2016 Beniamino Galvani <b.galvani@gmail.com>
+ 
+ obj-y += board-common.o sm.o board-info.o capsule.o
++obj-$(CONFIG_MESON_EARLY_CACHE) += cache.o
+ obj-$(CONFIG_MESON_GX) += board-gx.o
+ ifeq ($(CONFIG_SPL_BUILD),y)
+ obj-$(CONFIG_MESON_GXBB) += dram-gxbb.o
+diff --git a/arch/arm/mach-meson/board-common.c b/arch/arm/mach-meson/board-common.c
+index f86f07bc..e5f622aa 100644
+--- a/arch/arm/mach-meson/board-common.c
++++ b/arch/arm/mach-meson/board-common.c
+@@ -45,7 +45,7 @@ int dram_init(void)
+ 	if (len < sizeof(*val) * 2)
+ 		return -EINVAL;
+ 
+-	/* Use unaligned access since cache is still disabled */
++	/* The FDT property may only be aligned to 4 bytes. */
+ 	gd->ram_size = get_unaligned_be64(&val[1]);
+ 
+ 	return 0;
+diff --git a/arch/arm/mach-meson/cache.c b/arch/arm/mach-meson/cache.c
+new file mode 100644
+index 00000000..2d182e18
+--- /dev/null
++++ b/arch/arm/mach-meson/cache.c
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include <cpu_func.h>
++#include <init.h>
++#include <malloc.h>
++#include <asm/cache.h>
++#include <asm/global_data.h>
++#include <asm/system.h>
++#include <asm/armv8/mmu.h>
++#include <linux/sizes.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++int arch_cpu_init(void)
++{
++	ulong size;
++	void *table;
++
++	/* Allow for alignment and leave 8 KiB for pre-relocation drivers. */
++	size = PGTABLE_SIZE;
++	if (gd->malloc_limit - gd->malloc_ptr < size + PAGE_SIZE + SZ_8K)
++		return 0;
++
++	table = memalign(PAGE_SIZE, size);
++	if (!table)
++		return 0;
++
++	gd->arch.tlb_addr = (ulong)table;
++	gd->arch.tlb_size = size;
++	icache_enable();
++	dcache_enable();
++
++	return 0;
++}
++
++void enable_caches(void)
++{
++	/* Rebuild the tables at the address selected by arm_reserve_mmu(). */
++	if (gd->arch.tlb_fillptr) {
++		dcache_disable();
++		gd->arch.tlb_fillptr = 0;
++	} else {
++		icache_enable();
++	}
++	dcache_enable();
++}
+-- 
+2.56.1
+

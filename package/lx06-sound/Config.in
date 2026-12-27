@@ -1,0 +1,11 @@
+config BR2_PACKAGE_LX06_SOUND
+	bool "lx06-sound"
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_ALSA_LIB_PCM
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_SPEEXDSP
+	help
+	  Speaker output server: keeps the TAS5805M PCM open and mixes
+	  the client streams (voice > alarm > aux-in > media/Bluetooth,
+	  lower classes ducked). Clients connect to
+	  /run/lx06/sound.sock; lx06-play is a command-line client.

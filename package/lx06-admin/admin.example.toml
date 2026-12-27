@@ -1,0 +1,14 @@
+# lx06-admin settings: copy to /data/lx06/admin/admin.toml (root's console; the start script sets owner and mode).
+
+url = "https://lx06.example.com"         # where the browser finds the page; the reverse proxy has the certificate
+# listen = "0.0.0.0:8080"                # plain HTTP, for the proxy
+proxy = ["192.168.1.2"]                  # address of the proxy as the speaker sees it; nobody else is answered
+
+# OpenID Connect. Kanidm: every client has an issuer of its own. Redirect URL: <url>/callback
+issuer = "https://idm.example.com/oauth2/openid/lx06"
+client_id = "lx06"
+client_secret = ""
+
+group = "lx06_admins"                    # who may come in; needs the scope "groups"
+# users = ["name"]                       # or by name or sub
+# scope = "openid profile groups"

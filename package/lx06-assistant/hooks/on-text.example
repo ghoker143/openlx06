@@ -1,0 +1,8 @@
+#!/bin/sh
+# Example text hook: copy to /etc/lx06-assistant/on-text (or set hook.dir) and make it executable.
+# $1 is the recognised text (backend = wyoming). Whatever is printed is spoken.
+# LX06_BACKEND names the backend.
+case "$1" in
+*几点*) date '+现在是%H点%M分' ;;
+*) echo "你说的是：$1" ;;
+esac

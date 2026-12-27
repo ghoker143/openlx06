@@ -1,0 +1,78 @@
+From: lx06-os
+Subject: [PATCH] feat(amlogic): axg: allow an SCP firmware without BL301
+
+The open SCP firmware (package/lx06-scp) replaces both BL30 and its board
+plug-in BL301. Build with AML_SCP_BL301=0 for it: BL31 then sends BL30 only
+and leaves SYS_CPU_CFG7 to the SCP. The default is unchanged.
+
+Upstream: https://github.com/jbrun3t/arm-trusted-firmware, branch amlogic/dev; here it is optional
+---
+diff -ruN a/plat/amlogic/axg/axg_bl31_setup.c b/plat/amlogic/axg/axg_bl31_setup.c
+--- a/plat/amlogic/axg/axg_bl31_setup.c	2026-12-26 17:04:06.690729630 +0000
++++ b/plat/amlogic/axg/axg_bl31_setup.c	2026-12-26 17:04:06.702758880 +0000
+@@ -116,12 +116,18 @@
+ 	return AML_AO_RTI_SCP_IS_READY(mmio_read_32(AML_AO_RTI_SCP_STAT));
+ }
+ 
++/*
++ * Amlogic's BL30 takes its board plug-in, BL301, once it runs, and reports
++ * ready only then. An SCP firmware without plug-in reports ready on its own:
++ * build with AML_SCP_BL301=0.
++ */
+ static inline void axg_scp_boot(void)
+ {
+ 	aml_scpi_upload_scp_fw(bl30_image_info.image_base,
+ 			       bl30_image_info.image_size, 0);
+-	aml_scpi_upload_scp_fw(bl301_image_info.image_base,
+-			       bl301_image_info.image_size, 1);
++	if (AML_SCP_BL301 != 0)
++		aml_scpi_upload_scp_fw(bl301_image_info.image_base,
++				       bl301_image_info.image_size, 1);
+ 	while (!axg_scp_ready())
+ 		;
+ }
+@@ -159,6 +165,15 @@
+ 
+ void bl31_platform_setup(void)
+ {
++	/*
++	 * AO_TIMESTAMP_CNTL[8:0] and bit 25 of SYS_CPU_CFG7 are cleared for
++	 * consistent CPU counters. The open SCP firmware clears bit 25 and is
++	 * the only writer of SYS_CPU_CFG7: it read-modify-writes the register
++	 * on every core power transition, so a second writer would race it.
++	 */
++	if (AML_SCP_BL301 == 0)
++		mmio_clrbits_32(AML_AO_TIMESTAMP_CNTL, PLAT_AO_TIMESTAMP_CNTL);
++
+ 	aml_mhu_secure_init();
+ 
+ 	gicv2_driver_init(&axg_gic_data);
+diff -ruN a/plat/amlogic/axg/axg_common.c b/plat/amlogic/axg/axg_common.c
+--- a/plat/amlogic/axg/axg_common.c	2026-12-26 17:04:06.692858313 +0000
++++ b/plat/amlogic/axg/axg_common.c	2026-12-26 17:04:06.702787857 +0000
+@@ -108,8 +108,10 @@
+  ******************************************************************************/
+ unsigned int plat_get_syscnt_freq2(void)
+ {
++#if AML_SCP_BL301
+ 	mmio_clrbits_32(AML_SYS_CPU_CFG7, PLAT_SYS_CPU_CFG7);
+ 	mmio_clrbits_32(AML_AO_TIMESTAMP_CNTL, PLAT_AO_TIMESTAMP_CNTL);
++#endif
+ 
+ 	return AML_OSC24M_CLK_IN_HZ;
+ }
+diff -ruN a/plat/amlogic/axg/platform.mk b/plat/amlogic/axg/platform.mk
+--- a/plat/amlogic/axg/platform.mk	2026-12-26 17:04:06.694402301 +0000
++++ b/plat/amlogic/axg/platform.mk	2026-12-26 17:04:06.702806848 +0000
+@@ -85,6 +85,11 @@
+ endif
+ endif
+ 
++# Send Amlogic's BL301 after BL30. 0 for an SCP firmware that takes no plug-in.
++AML_SCP_BL301			?= 1
++$(call assert_boolean,AML_SCP_BL301)
++$(eval $(call add_define,AML_SCP_BL301))
++
+ # Verify build config
+ # -------------------
+ 

@@ -1,0 +1,10 @@
+config BR2_PACKAGE_LX06_AGENT
+	bool "lx06-agent"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	depends on BR2_PACKAGE_LX06_ASSISTANT
+	select BR2_PACKAGE_HOST_RUSTC
+	help
+	  Understands what the user says instead of Xiaomi: a language
+	  model with the speaker, the home's devices and the alarms as
+	  tools. Runs once /data/lx06/agent/agent.toml exists and
+	  assistant.conf says brain = agent.

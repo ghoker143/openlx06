@@ -1,0 +1,6 @@
+# locally computed; the SDK files match its sha256.sum
+sha256  815b46895d541d434c94ed4118afbd13c694059e53de312ad6f29b4fdbe95f9c  lx06-scp-9d0bd55028f4e475d5a9e96d8e3400ceb1ce0f19.tar.gz
+sha256  326614eef9f65c8c37e83e47870cb93d0f570a1c495f5d89da6b4d85ea6b9cb6  zephyr-4.5.0.tar.gz
+sha256  4ee154a85f45bdd27b35c7341ce4ac487a863a2c9c513d3baa19302f77934649  cmsis_6-1c1840af7a7e757d6e2fec3ddb0e5ce0dfcc93c8.tar.gz
+sha256  ca9bc0ff66fafca1dac9d592a36d953cf16d096a9d09b1c0357f021cf9f6a7eb  zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz
+sha256  21b85981cb5a1818d9bc53d82af80f208946ec038b982ff1907287572ed3a634  toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz

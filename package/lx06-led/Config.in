@@ -1,0 +1,7 @@
+config BR2_PACKAGE_LX06_LED
+	bool "lx06-led"
+	help
+	  LED ring daemon: the only writer of the 18 RGB LEDs. Composes
+	  the stock-style effects (wake direction, listening, thinking,
+	  speaking, mute, volume, setup, night dimming) from commands
+	  sent by the hooks (`lx06-led <command>`).

@@ -1,0 +1,9 @@
+config BR2_PACKAGE_LX06_BLEGW
+	bool "lx06-blegw"
+	depends on BR2_PACKAGE_LX06_MIOT
+	select BR2_PACKAGE_CJSON
+	select BR2_PACKAGE_OPENSSL
+	help
+	  BLE gateway for the Mi Home account (the stock mibt_mesh_rtl
+	  role): Bluetooth Mesh devices and MiBeacon sensors, bridged to
+	  the device cloud through lx06-miot.

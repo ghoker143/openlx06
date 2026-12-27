@@ -1,0 +1,245 @@
+#!/bin/sh
+# Wi-Fi on wlan0: station (wpa_supplicant + udhcpc), or the stock setup access point for Mi Home provisioning.
+#
+# Station configuration: /data/etc/wpa_supplicant.conf (written by provisioning), else /etc/wpa_supplicant.conf
+# (only from the untracked local/overlay, see board/lx06/post-build.sh). Without any network the speaker starts
+# provisioning by itself, like the stock first boot; holding the play key for 3 s starts it later (lx06-miot).
+#
+#   S45wifi oobe [boot|key]   setup AP "xiaomi-wifispeaker-lx06_miapXXXX" (open, 10.0.0.1/24, udhcpd) and
+#                             lx06-oobe on UDP 54321; on success back to the new router, else to the old one
+#   S45wifi oobe-stop         end provisioning
+# OOBE_OPTS (e.g. -P to claim a made-up device and only record what the app sends), OOBE_TIMEOUT and
+# WIFI_COUNTRY can be set in /data/etc/default/wifi.
+CONF=/data/etc/wpa_supplicant.conf
+[ -f $CONF ] || CONF=/etc/wpa_supplicant.conf
+KEYS=/sys/devices/platform/secure-storage/keys
+RUN=/run/lx06
+# Regulatory country (ISO 3166 alpha-2) unless wpa_supplicant.conf sets its own: without one the world
+# domain "00" makes most 5 GHz channels passive-scan and association at boot takes ~2 s longer.
+WIFI_COUNTRY=CN
+OOBE_TIMEOUT=900
+OOBE_OPTS=
+BLE_KEY=/etc/lx06/ble-oobe-public.pem
+SOUND=/data/lx06/sound
+[ -r /etc/default/wifi ] && . /etc/default/wifi
+[ -r /data/etc/default/wifi ] && . /data/etc/default/wifi
+
+# mac_wifi is either "xx:xx:xx:xx:xx:xx" text or 6 raw bytes
+unifykey_mac() {
+	[ -r $KEYS/$1 ] || return 1
+	m=$(tr -d '\n\0 ' < $KEYS/$1)
+	case "$m" in
+	??:??:??:??:??:??) ;;
+	*) m=$(hexdump -v -n 6 -e '6/1 "%02x:"' $KEYS/$1); m=${m%:} ;;
+	esac
+	echo "$m" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' && echo "$m"
+}
+
+# rtw88 deep power save (LCLK) on the 8821CS once failed with "firmware failed to ack driver for entering Deep
+# Power mode" + WARN. The stock vendor driver runs with power management off entirely (rtw_power_mgnt=0);
+# keep normal LPS but leave out the deep state. Runtime module parameter, read on every LPS entry.
+LPS_DEEP=/sys/module/rtw88_core/parameters/disable_lps_deep
+# Off, the chip needs 0.66 s to come back, twice on the way to a connection (board/lx06/patches/linux/0011).
+IPS=/sys/module/rtw88_core/parameters/disable_ips
+
+# Switch the chip on. That takes 0.66 s, so init does it while the other scripts run (inittab); start waits for it.
+power() {
+	(
+		flock 8
+		[ $(($(cat /sys/class/net/wlan0/flags) & 1)) = 0 ] || exit 0
+		[ -w $LPS_DEEP ] && echo Y > $LPS_DEEP
+		[ -w $IPS ] && echo Y > $IPS
+		mac=$(unifykey_mac mac_wifi) && ip link set wlan0 address "$mac" ||
+			echo "wifi: no unifykey MAC, keeping $(cat /sys/class/net/wlan0/address)"
+		ip link set wlan0 up
+	) 8> /run/wlan0.lock
+}
+
+country_opt() {
+	if [ -n "$WIFI_COUNTRY" ] && ! grep -q '^country=' "$1"; then
+		echo "country=$WIFI_COUNTRY" > /var/run/wpa_country.conf
+		echo "-I /var/run/wpa_country.conf"
+	fi
+}
+
+has_network() { grep -q '^network=' $CONF 2>/dev/null; }
+
+sta_start() {
+	has_network || { echo "wifi: no networks in $CONF"; return 1; }
+	# 9>&-: daemons must not keep the provisioning lock
+	wpa_supplicant -B -i wlan0 -c $CONF $(country_opt $CONF) -P /var/run/wpa_supplicant.pid 9>&-
+	# In the background: nothing else at boot needs to wait for the router. One request a second, because the first
+	# ones go out before Wi-Fi has associated. With the lease the clock is set (default.script.d/ntp).
+	setsid udhcpc -f -i wlan0 -S -t 10 -T 1 -A 3 >/dev/null 2>&1 </dev/null 9>&- &
+	echo $! > /var/run/udhcpc.wlan0.pid
+}
+
+killpid() { [ -f "$1" ] && kill $(cat "$1") 2>/dev/null; rm -f "$1"; }
+
+sta_stop() {
+	killpid /var/run/udhcpc.wlan0.pid
+	killpid /var/run/wpa_supplicant.pid
+}
+
+prompt() { [ -f $SOUND/$1.opus ] && lx06-play -c voice $SOUND/$1.opus 2>/dev/null; }
+
+ap_start() {
+	mac=$(cat /sys/class/net/wlan0/address)
+	suffix=$(echo "$mac" | tr -d ':' | tail -c 5 | tr a-f A-F)
+	ch=$(( $(date +%s) % 11 + 1 ))	# random channel 1..11, as the stock ap_start
+	cat > $RUN/ap.conf <<-EOF
+	ctrl_interface=/var/run/wpa_supplicant_ap
+	network={
+		ssid="xiaomi-wifispeaker-lx06_miap$suffix"
+		mode=2
+		frequency=$((2407 + 5 * ch))
+		key_mgmt=NONE
+	}
+	EOF
+	cat > $RUN/udhcpd.conf <<-EOF
+	start 10.0.0.10
+	end 10.0.0.60
+	interface wlan0
+	max_leases 50
+	lease_file $RUN/udhcpd.leases
+	option subnet 255.255.255.0
+	option router 10.0.0.1
+	option lease 3600
+	EOF
+	: > $RUN/udhcpd.leases
+	ip addr flush dev wlan0
+	ip link set wlan0 up
+	ip addr add 10.0.0.1/24 dev wlan0
+	wpa_supplicant -B -i wlan0 -c $RUN/ap.conf $(country_opt $RUN/ap.conf) -P /var/run/wpa_ap.pid 9>&- || return 1
+	# foreground + $!: this busybox writes no pid files
+	udhcpd -f $RUN/udhcpd.conf > /dev/null 2>&1 9>&- &
+	echo $! > /var/run/udhcpd.pid
+	logger -t wifi "setup access point on channel $ch"
+}
+
+ap_stop() {
+	killpid /var/run/udhcpd.pid
+	killpid /var/run/wpa_ap.pid
+	ip addr flush dev wlan0
+}
+
+# up to $1 seconds for an IPv4 address from the router
+wait_ip() {
+	i=0
+	while [ $i -lt $1 ]; do
+		ip -4 addr show dev wlan0 | grep -q 'inet ' && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+
+ble_join() {
+	[ -e $RUN/ble-oobe ] || return 1
+	trap 'rm -f $RUN/ble-joining $RUN/ble-bound; exit 1' TERM INT
+	rm -f $RUN/ble-joining $RUN/ble-bound
+	ap_stop
+	CONF=/data/etc/wpa_supplicant.conf
+	sta_start && wait_ip 40 || { sta_stop; return 1; }
+	/etc/init.d/S55miot stop
+	sleep 1
+	: > $RUN/ble-joining
+	/etc/init.d/S55miot start
+	i=0
+	while [ $i -lt 30 ]; do
+		[ -e $RUN/ble-bound ] && return 0
+		sleep 1; i=$((i+1))
+	done
+	logger -t wifi "BLE connected to router, still waiting for cloud binding"
+	return 2
+}
+
+ble_finish() {
+	[ -e $RUN/ble-oobe ] || return 0
+	rm -f $RUN/ble-oobe $RUN/ble-joining $RUN/ble-bound
+	[ ! -x /etc/init.d/S56blegw ] || /etc/init.d/S56blegw start 9>&-
+}
+
+oobe() {
+	mkdir -p $RUN /data/etc
+	exec 9> $RUN/oobe.lock
+	flock -n 9 || { echo "wifi: provisioning already running"; exit 0; }
+	echo $$ > $RUN/oobe.pid
+	trap 'ap_stop; ble_finish; lx06-led setup 0; rm -f $RUN/oobe.pid; sta_start; exit 1' TERM INT
+	sta_stop
+	ap_stop
+	# at boot this runs before the LED and sound services
+	i=0; while [ $i -lt 20 ] && ! { [ -S $RUN/led.sock ] && [ -S $RUN/sound.sock ]; }; do sleep 1; i=$((i + 1)); done
+	: > $RUN/booted		# provisioning has its own prompts: no start-up sound afterwards
+	lx06-led boot 0
+	lx06-led setup 1
+	case "$1" in
+	key) prompt enter_config_mode ;;
+	*) prompt init_wifi_config ;;
+	esac
+	# The controller has one legacy advertising set. Release it for connectable BLE advertising.
+	if [ -r "$BLE_KEY" ] && [ -x /etc/init.d/S56blegw ] && [ -d /sys/class/bluetooth/hci0 ]; then
+		: > $RUN/ble-oobe
+		/etc/init.d/S56blegw stop
+		sleep 1
+		OOBE_OPTS="$OOBE_OPTS -B $BLE_KEY"
+	fi
+	rc=1
+	while :; do
+		ap_start || { logger -t wifi "cannot start the setup access point"; break; }
+		# shellcheck disable=SC2086
+		lx06-oobe -L -t "$OOBE_TIMEOUT" $OOBE_OPTS 9>&- &
+		echo $! > $RUN/oobe-server.pid
+		wait $!
+		rc=$?
+		rm -f $RUN/oobe-server.pid
+		[ $rc = 3 ] && break  # BLE completed the station transition
+		if [ $rc = 4 ]; then prompt setup_failure; continue; fi
+		ap_stop
+		[ $rc = 0 ] || { prompt wifi_timeout_exit_config; break; }
+		CONF=/data/etc/wpa_supplicant.conf
+		[ -f $CONF ] || CONF=/etc/wpa_supplicant.conf
+		sta_start && wait_ip 40 && break
+		logger -t wifi "router not reachable with the new configuration, provisioning again"
+		sta_stop
+		prompt setup_failure
+	done
+	ble_finish
+	lx06-led setup 0
+	rm -f $RUN/oobe.pid
+	if ip -4 addr show dev wlan0 | grep -q 'inet '; then
+		prompt init_wifi_success
+		# the next cloud login reports the pending bind (bindkey in _otc.info)
+		[ $rc = 3 ] || { [ -f /data/lx06/bind.pending ] && [ -x /etc/init.d/S55miot ] && /etc/init.d/S55miot restart 9>&-; }
+	else
+		sta_start
+	fi
+}
+
+case "$1" in
+start)
+	i=0; while [ ! -d /sys/class/net/wlan0 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+	[ -d /sys/class/net/wlan0 ] || { echo "wifi: no wlan0"; exit 1; }
+	power
+	if ! has_network; then
+		echo "wifi: not configured, starting provisioning"
+		setsid "$0" oobe boot > /dev/null 2>&1 < /dev/null &
+		exit 0
+	fi
+	# in the foreground: loaded from the NAND together with all the other services it takes 1.3 s longer
+	sta_start
+	echo "wifi: started"
+	;;
+stop)
+	"$0" oobe-stop
+	sta_stop
+	;;
+restart) $0 stop; sleep 1; $0 start ;;
+oobe) oobe "$2" ;;
+ble-join) ble_join ;;
+power) power ;;
+oobe-stop)
+	killpid $RUN/oobe-server.pid
+	[ -f $RUN/oobe.pid ] && kill $(cat $RUN/oobe.pid) 2>/dev/null
+	;;
+*) echo "usage: $0 {start|stop|restart|oobe [boot|key]|oobe-stop}"; exit 1 ;;
+esac

@@ -1,0 +1,34 @@
+/dts-v1/;
+/*
+ * LX06 OS rescue ramboot: `tools/lx06-rescue ramboot images/ramboot.itb` (U-Boot fastboot boot).
+ * The FIT sits in the fastboot buffer (0x1000000-0x5000000); U-Boot uses the initramfs in place
+ * (initrd_high=~0), so the kernel must load outside the buffer: 0x5400000, above BL31
+ * (0x5000000-0x5300000), 2 MB aligned. Default config "ram" (lx06.env start_ram): no NAND root,
+ * the shared data partition is still mounted, nothing is marked good (rauc.slot=R).
+ */
+/ {
+	description = "LX06 OS ramboot (initramfs)";
+	#address-cells = <1>;
+	images {
+		kernel {
+			data = /incbin/("Image.zst");
+			type = "kernel"; arch = "arm64"; os = "linux"; compression = "zstd";
+			load = <0x5400000>; entry = <0x5400000>;
+			hash { algo = "sha256"; };
+		};
+		ramdisk {
+			data = /incbin/("rootfs.cpio.zst");
+			type = "ramdisk"; arch = "arm64"; os = "linux"; compression = "none";
+			hash { algo = "sha256"; };
+		};
+		fdt {
+			data = /incbin/("meson-axg-xiaomi-lx06.dtb");
+			type = "flat_dt"; arch = "arm64"; compression = "none";
+			hash { algo = "sha256"; };
+		};
+	};
+	configurations {
+		default = "ram";
+		ram { kernel = "kernel"; ramdisk = "ramdisk"; fdt = "fdt"; };
+	};
+};

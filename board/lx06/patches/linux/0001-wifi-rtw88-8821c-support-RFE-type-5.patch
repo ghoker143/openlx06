@@ -1,0 +1,21 @@
+From: lx06-os
+Subject: [PATCH] wifi: rtw88: 8821c: support RFE type 5
+
+RTL8821CS modules with efuse RFE option 5 (2 antennas, no antenna
+switch, WL at WLG) fail to probe with "rfe 5 isn't supported", e.g. the
+one in the Xiaomi LX06 speaker. The coex code already classifies type 5
+together with 6 ("2-Ant, no switch, WLG") and nothing else in the driver
+tells them apart, so use the same tables as type 6.
+
+Upstream: not submitted
+---
+--- a/drivers/net/wireless/realtek/rtw88/rtw8821c.c	2026-12-17 14:04:46.132779797 +0000
++++ b/drivers/net/wireless/realtek/rtw88/rtw8821c.c	2026-12-17 14:04:46.142242530 +0000
+@@ -1949,6 +1949,7 @@
+ 	[0] = RTW_DEF_RFE(8821c, 0, 0, 0),
+ 	[2] = RTW_DEF_RFE_EXT(8821c, 0, 0, 0, 2),
+ 	[4] = RTW_DEF_RFE_EXT(8821c, 0, 0, 0, 2),
++	[5] = RTW_DEF_RFE(8821c, 0, 0, 0),
+ 	[6] = RTW_DEF_RFE(8821c, 0, 0, 0),
+ };
+ 

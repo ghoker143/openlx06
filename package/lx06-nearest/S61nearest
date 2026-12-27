@@ -1,0 +1,26 @@
+#!/bin/sh
+# lx06-nearest (package/lx06-nearest): with other Xiaomi speakers around, only the closest one answers.
+# Options in /data/etc/default/nearest, e.g. NEAREST_OPTS="-g 0.5" when this speaker answers too often.
+
+DAEMON=/usr/sbin/lx06-nearest
+PIDFILE=/run/lx06-nearest.pid
+NEAREST_OPTS=
+# shellcheck source=/dev/null
+[ -f /data/etc/default/nearest ] && . /data/etc/default/nearest
+
+case "$1" in
+start)
+	# shellcheck disable=SC2086 # we need the word splitting
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/lx06-supervise -- $DAEMON -u lx-agent $NEAREST_OPTS
+	echo "nearest: started"
+	;;
+stop)
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+esac
